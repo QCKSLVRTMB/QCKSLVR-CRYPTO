@@ -1,9 +1,9 @@
 from __future__ import annotations
+
 import json
 import os
 import re
 import tempfile
-import time
 from datetime import datetime, timezone, date
 from pathlib import Path
 from typing import Any
@@ -88,7 +88,6 @@ def migrate(raw: Any) -> dict:
     ver = int(raw.get("version") or 5)
 
     if ver < 6:
-        # Удаляем MOEX-специфичные ключи
         for k in ("cb_rate", "cash_reserve", "tax_rate", "deposit",
                   "portfolio_data", "portfolio_cash", "portfolio_cash_file",
                   "portfolio_cash_pct", "fundamental_data",
