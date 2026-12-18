@@ -1,57 +1,88 @@
+# core/ranking.py
+"""Рейтинг: 3 критерия — rank + W + strength. Максимум 300 баллов."""
+
 from __future__ import annotations
 
 import pandas as pd
 
-from core.cmc_historical import fetch_cmc_historical_snapshot
-from core.config import DEFAULT_W_FORMATIONS
+
+_W_MAP = {"вверх": 100, "рейндж": 50, "вниз": 0}
+
+
+def _rank_score(rank) -> int:
+    """rank 1 → 100, rank 2 → 99, …, rank 100 → 1, rank 101+ → 0."""
+    try:
+        r = int(rank)
+    except (TypeError, ValueError):
+        return 0
+    if r < 1:
+        return 0
+    return max(0, 101 - r)
+
+
+def _strength(price, ext_price) -> float:
+    """(PRICE / EXT_PRICE − 1) × 100."""
+    try:
+        p = float(price or 0)
+        e = float(ext_price or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    if e <= 0 or p <= 0:
+        return 0.0
+    return (p / e - 1.0) * 100.0
 
 
 def calc_ranking(
     df: pd.DataFrame,
-    state_w_forms: dict,
-    extreme_date: str,
-    btc_ext: float,
-    btc_curr: float,
+    w_forms: dict,
+    extreme_date: str = "",
+    btc_ext: float = 0.0,
+    btc_curr: float = 0.0,
+    top_n: int = 1000,
 ) -> pd.DataFrame:
-    """Рейтинг по 2 критериям: W-форма (0/50/100) + Сила vs BTC (0/50/100). Макс. 200."""
-    df = df.copy()
+    """
+    Считает рейтинг. Добавляет колонки:
+      strength       — % изменение от экстремума
+      score_rank     — 0..100 (по RANK)
+      score_w        — 0 / 50 / 100
+      score_strength — 0 / 100
+      total_score    — сумма (0..300)
+    Ограничивает датафрейм первыми top_n по RANK.
+    """
+    if df is None or df.empty:
+        return df if df is not None else pd.DataFrame()
 
-    # 1. W-форма
-    w_forms = state_w_forms or DEFAULT_W_FORMATIONS
-    w_scores = {"вверх": 100, "рейдж": 50, "рейндж": 50, "вниз": 0}
-    df["w_form"] = df["SECID"].map(w_forms).fillna("-").astype(str).str.lower().str.strip()
-    df["score_w"] = df["w_form"].map(w_scores).fillna(0)
+    out = df.copy()
 
-    # 2. Сила vs BTC
-    btc_chg = (btc_curr / btc_ext - 1) if btc_ext > 0 else 0.0
-
-    # Один раз тянем снимок и мапим на все строки (векторизация вместо apply)
-    snapshot = fetch_cmc_historical_snapshot(extreme_date)
-    ext_prices = df["SECID"].astype(str).str.upper().map(lambda s: snapshot.get(s, 0.0))
-    ext_prices = pd.to_numeric(ext_prices, errors="coerce").fillna(0.0)
-
-    curr_prices = pd.to_numeric(df["PRICE"], errors="coerce").fillna(0.0)
-
-    valid = (curr_prices > 0) & (ext_prices > 0)
-    stock_chg = pd.Series(0.0, index=df.index)
-    stock_chg[valid] = (curr_prices[valid] / ext_prices[valid] - 1)
-    df["rel_strength"] = ((stock_chg - btc_chg) * 100).where(valid, 0.0)
-
-    # Шкала силы: >0 → 100, -5%..0 → 50, <-5% → 0
-    df["score_strength"] = df["rel_strength"].apply(
-        lambda v: 100 if v > 0 else (50 if v >= -5 else 0)
+    # 1) strength
+    out["strength"] = out.apply(
+        lambda r: _strength(r.get("PRICE"), r.get("EXT_PRICE")), axis=1
     )
 
-    # Итог
-    df["total_score"] = df["score_w"] + df["score_strength"]
-    return df
+    # 2) score_rank
+    rank_col = next(
+        (c for c in ("RANK", "rank", "cmcRank", "rank_cmc", "cmc_rank") if c in out.columns),
+        None,
+    )
+    if rank_col:
+        out["score_rank"] = out[rank_col].apply(_rank_score)
+    else:
+        out["score_rank"] = 0
 
+    # 3) score_w
+    out["score_w"] = out["SECID"].apply(
+        lambda t: _W_MAP.get(str(w_forms.get(str(t).upper(), "")).lower(), 50)
+    )
 
-def get_asset_color(rel_strength: float, total_score: int) -> str:
-    if total_score >= 150 and rel_strength > 0:
-        return "green"
-    if total_score >= 100:
-        return "yellow"
-    if rel_strength > 0:
-        return "orange"
-    return "red"
+    # 4) score_strength
+    out["score_strength"] = (out["strength"] > 0).astype(int) * 100
+
+    # 5) total
+    out["total_score"] = out["score_rank"] + out["score_w"] + out["score_strength"]
+
+    # 6) топ-N по рангу
+    if rank_col:
+        out["_rn"] = pd.to_numeric(out[rank_col], errors="coerce")
+        out = out[out["_rn"].between(1, top_n)].drop(columns=["_rn"])
+
+    return out
