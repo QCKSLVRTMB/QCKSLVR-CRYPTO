@@ -16,17 +16,13 @@ def fetch_cmc_historical_snapshot(date_str: str, limit: int = 500) -> dict[str, 
     Возвращает словарь { "SYMBOL": price_float }.
     """
     try:
-        # Преобразуем "27.11.2022" -> "2022-11-27"
         dt = pd.to_datetime(date_str, format="%d.%m.%Y")
         iso_date = dt.strftime("%Y-%m-%d")
     except Exception:
         st.error(f"Неверный формат даты: {date_str}. Ожидается DD.MM.YYYY")
         return {}
 
-    params = {
-        "date": iso_date,
-        "limit": limit,
-    }
+    params = {"date": iso_date, "limit": limit}
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
         "Accept": "application/json",
@@ -50,7 +46,6 @@ def fetch_cmc_historical_snapshot(date_str: str, limit: int = 500) -> dict[str, 
         symbol = str(coin.get("symbol", "")).upper()
         if not symbol:
             continue
-        # Цена в USD лежит в первом элементе списка quotes (name == "2781")
         quotes = coin.get("quotes") or []
         if quotes:
             price = quotes[0].get("price")
@@ -61,3 +56,9 @@ def fetch_cmc_historical_snapshot(date_str: str, limit: int = 500) -> dict[str, 
         st.warning(f"Не удалось извлечь цены из ответа API за {date_str}.")
 
     return prices
+
+
+def get_extreme_price(symbol: str, date_str: str) -> float:
+    """Получает цену конкретной монеты на дату экстремума."""
+    snapshot = fetch_cmc_historical_snapshot(date_str)
+    return snapshot.get(symbol.upper(), 0.0)
