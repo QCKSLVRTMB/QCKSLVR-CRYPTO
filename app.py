@@ -36,19 +36,9 @@ def fmt_price_ru(value, currency: str = "USD") -> str:
 
     curr = (currency or "USD").upper()
     if curr in ("BTC", "ETH"):
-        if v >= 1:
-            decimals = 4
-        elif v >= 0.001:
-            decimals = 6
-        else:
-            decimals = 10
+        decimals = 4 if v >= 1 else (6 if v >= 0.001 else 10)
     else:
-        if v >= 1:
-            decimals = 2
-        elif v >= 0.01:
-            decimals = 4
-        else:
-            decimals = 10
+        decimals = 2 if v >= 1 else (4 if v >= 0.01 else 10)
 
     if decimals >= 10:
         s = f"{v:.10f}".rstrip("0").rstrip(".")
@@ -74,12 +64,13 @@ def fmt_pct_ru(value) -> str:
     except (TypeError, ValueError):
         return "—"
     s = f"{v:.2f}".replace(".", ",")
-    if v > 0:
-        return f"+{s}%"
-    return f"{s}%"
+    return f"+{s}%" if v > 0 else f"{s}%"
 
 
-def fmt_strength_emoji(value) -> str:
+def fmt_strength_emoji(value, has_data: bool = True) -> str:
+    """Сила актива: '—' если нет данных о цене на экстремуме; иначе emoji + %."""
+    if not has_data:
+        return "—"
     try:
         v = float(value)
     except (TypeError, ValueError):
@@ -93,7 +84,6 @@ def fmt_strength_emoji(value) -> str:
 
 
 def fmt_date_ru(value) -> str:
-    """dateAdded (ISO '2020-11-11T00:00:00.000Z') → '11.11.2020'."""
     if value is None:
         return "—"
     s = str(value).strip()
@@ -101,26 +91,6 @@ def fmt_date_ru(value) -> str:
         return "—"
     try:
         return pd.to_datetime(s, utc=True).strftime("%d.%m.%Y")
-    except Exception:
-        return "—"
-
-
-def fmt_age_ru(value) -> str:
-    """Возраст монеты по dateAdded: '7.3' лет или '5 мес'."""
-    if value is None:
-        return "—"
-    s = str(value).strip()
-    if not s or s.lower() in ("nan", "none", "nat"):
-        return "—"
-    try:
-        dt = pd.to_datetime(s, utc=True)
-        if pd.isna(dt):
-            return "—"
-        days = (pd.Timestamp.now(tz="UTC") - dt).days
-        years = days / 365.25
-        if years < 1:
-            return f"{max(0, int(years * 12))} мес"
-        return f"{years:.1f}"
     except Exception:
         return "—"
 
@@ -138,7 +108,7 @@ def _re_match_date(s: str) -> bool:
 
 
 # ============================================================
-# Парсер «W формация.xlsx» (новый + старый формат)
+# Парсер «W формация.xlsx»
 # ============================================================
 def parse_w_file(xls: pd.ExcelFile) -> dict:
     sheet = "Лист1" if "Лист1" in xls.sheet_names else xls.sheet_names[0]
@@ -253,14 +223,14 @@ def load_market_data(ext_date: str, currency: str, old_map_items: tuple) -> pd.D
     return df_current
 
 
-@st.cache_data(ttl=3600, show_spinner="Расчёт W-формаций по CMC OHLC (топ-30)...")
+@st.cache_data(ttl=3600, show_spinner="Расчёт W-формаций по CMC OHLC (топ-30 монет)...")
 def load_w_forms(ticker_id_pairs: tuple, days_back: int = 180) -> dict:
     df_w = pd.DataFrame(list(ticker_id_pairs), columns=["SECID", "CMC_ID"])
     try:
         return build_w_forms(df_w, days_back=days_back, max_coins=30, max_workers=8)
     except Exception as e:
         st.warning(f"Ошибка расчёта W-формаций: {e}")
-        return {t[0]: "рейндж" for t in ticker_id_pairs}
+        return {}
 
 
 def _sync(key: str, gkey: str) -> None:
@@ -272,7 +242,6 @@ def _sync_extreme() -> None:
     try:
         datetime.strptime(val, "%d.%m.%Y")
         state.set_global("extreme_date", val)
-        # НЕ вызываем st.cache_data.clear() — ext_date изменится → cache miss сам.
         st.rerun()
     except ValueError:
         st.error("Формат даты: DD.MM.YYYY")
@@ -344,8 +313,8 @@ with st.sidebar:
         key="sb_calc_ohlc",
         on_change=_sync,
         args=("sb_calc_ohlc", "calc_ohlc"),
-        help="Если файл W не загружен — посчитать формации по OHLC CMC (топ-30). ~5–10 сек. "
-             "Без опции — «рейндж» по умолчанию для всех.",
+        help="Если файл W не загружен — посчитать формации по OHLC CMC (топ-30). "
+             "~5–10 сек. Остальные монеты получат «—» и 0 баллов за W.",
     )
 
     st.checkbox(
@@ -386,33 +355,21 @@ _tickers = (
     else ()
 )
 
+# W-формации: файл → OHLC (по чекбоксу) → пусто
 _w_file = st.session_state.get("w_forms_from_file", {})
 if w_file is not None and _w_file:
     _w_forms = dict(_w_file)
-    for t in _tickers:
-        _w_forms.setdefault(t, "рейндж")
     _w_source = "файл"
-elif st.session_state.get("sb_calc_ohlc", False) and not df_stocks.empty and "CMC_ID" in df_stocks.columns:
+elif G.get("calc_ohlc", False) and not df_stocks.empty and "CMC_ID" in df_stocks.columns:
     _pairs = tuple(zip(df_stocks["SECID"].astype(str), df_stocks["CMC_ID"]))
     _w_forms = load_w_forms(_pairs, days_back=180)
     _w_source = "CMC OHLC (топ-30)"
 else:
-    _w_forms = {t: "рейндж" for t in _tickers}
-    _w_source = "по умолчанию (рейндж)"
+    _w_forms = {}
+    _w_source = "нет данных (прикрепите W файл)"
 
 if G.get("w_formations") != _w_forms:
     state.set_global("w_formations", _w_forms)
-
-# BTC baseline для силы относительно BTC
-_btc_ext = _btc_curr = 0.0
-if not df_stocks.empty:
-    _btc_row = df_stocks[df_stocks["SECID"].astype(str).str.upper() == "BTC"]
-    if not _btc_row.empty:
-        try:
-            _btc_ext = float(_btc_row["EXT_PRICE"].values[0] or 0.0)
-            _btc_curr = float(_btc_row["PRICE"].values[0] or 0.0)
-        except Exception:
-            pass
 
 st.caption(
     f"Тикеров: **{len(df_stocks)}** · W-формаций: **{len(_w_forms)}** "
@@ -460,12 +417,8 @@ with tab_market:
                              if "CATEGORIES" in df_m.columns else "—",
             "Дата размещения": df_m["DATE_ADDED"].map(fmt_date_ru)
                                if "DATE_ADDED" in df_m.columns else "—",
-            "Возраст, лет": df_m["DATE_ADDED"].map(fmt_age_ru)
-                            if "DATE_ADDED" in df_m.columns else "—",
             "Рыночная цена": df_m["PRICE"].map(lambda v: fmt_price_ru(v, currency)),
             "Цена на экстремуме": df_m["EXT_PRICE"].map(lambda v: fmt_price_ru(v, currency)),
-            "Капитализация": df_m["MARKET_CAP"].map(lambda v: fmt_price_ru(v, currency))
-                             if "MARKET_CAP" in df_m.columns else "—",
             "Объём 24ч": df_m["VALTODAY"].map(lambda v: fmt_price_ru(v, currency))
                          if "VALTODAY" in df_m.columns else "",
             "Изм. 24ч, %": df_m["CHANGE_24H"].map(fmt_pct_ru)
@@ -481,26 +434,19 @@ with tab_rating:
     if df_stocks.empty:
         st.warning("Нет данных для рейтинга.")
     else:
-        df_ranked = calc_ranking(
-            df_stocks,
-            _w_forms,
-            G["extreme_date"],
-            btc_ext=_btc_ext,
-            btc_curr=_btc_curr,
-            top_n=1000,
-        )
+        df_ranked = calc_ranking(df_stocks, _w_forms, G["extreme_date"], top_n=1000)
 
         if df_ranked.empty:
             st.warning("Рейтинг пуст: RANK отсутствует в данных CMC.")
         else:
-            def _w_label(ticker: str) -> str:
-                t = str(ticker).upper()
-                if _w_source == "файл" and w_file is not None:
-                    return _w_file.get(t, "—")
-                return _w_forms.get(t, "—")
+            # W для отображения: пусто → «—»
+            df_ranked["w_form"] = (
+                df_ranked["w_form_raw"].fillna("").replace("", "—")
+                if "w_form_raw" in df_ranked.columns
+                else "—"
+            )
 
-            df_ranked["w_form"] = df_ranked["SECID"].map(_w_label)
-
+            # Дата размещения для фильтра
             if "DATE_ADDED" in df_ranked.columns:
                 _dates = pd.to_datetime(df_ranked["DATE_ADDED"], errors="coerce", utc=True)
                 _dates = _dates.dt.tz_localize(None).dt.normalize()
@@ -521,7 +467,7 @@ with tab_rating:
                     )
                 with f_col2:
                     score_min, score_max = st.slider(
-                        "Сумма баллов", 0, 600, (0, 600), 1, key="flt_score",
+                        "Сумма баллов", 0, 300, (0, 300), 1, key="flt_score",
                     )
                 with f_col3:
                     w_options = sorted(df_ranked["w_form"].dropna().unique().tolist())
@@ -591,15 +537,11 @@ with tab_rating:
                 df_f = df_f[price_series <= price_max]
 
             if strength_mode == "Только с данными":
-                ext_s = pd.to_numeric(df_f["EXT_PRICE"], errors="coerce").fillna(0.0)
-                prc_s = pd.to_numeric(df_f["PRICE"], errors="coerce").fillna(0.0)
-                df_f = df_f[(ext_s > 0) & (prc_s > 0)]
+                df_f = df_f[df_f["has_ext_data"].fillna(False).astype(bool)]
             elif strength_mode == "Только сильные (> 0%)":
-                ext_s = pd.to_numeric(df_f["EXT_PRICE"], errors="coerce").fillna(0.0)
-                df_f = df_f[(ext_s > 0) & (df_f["strength"] > 0)]
+                df_f = df_f[df_f["has_ext_data"].fillna(False).astype(bool) & (df_f["strength"] > 0)]
             elif strength_mode == "Только слабые (< 0%)":
-                ext_s = pd.to_numeric(df_f["EXT_PRICE"], errors="coerce").fillna(0.0)
-                df_f = df_f[(ext_s > 0) & (df_f["strength"] < 0)]
+                df_f = df_f[df_f["has_ext_data"].fillna(False).astype(bool) & (df_f["strength"] < 0)]
 
             if date_from is not None:
                 df_f = df_f[df_f["_date_added_dt"] >= pd.Timestamp(date_from).normalize()]
@@ -621,6 +563,14 @@ with tab_rating:
                 df_f["TICKER_URL"] = df_f.apply(
                     lambda r: make_ticker_url(r.get("SLUG"), r.get("SECID")), axis=1
                 )
+                if "has_ext_data" in df_f.columns:
+                    _strength_disp = [
+                        fmt_strength_emoji(s, h)
+                        for s, h in zip(df_f["strength"], df_f["has_ext_data"])
+                    ]
+                else:
+                    _strength_disp = df_f["strength"].map(fmt_strength_emoji)
+
                 disp = pd.DataFrame({
                     "Лого": df_f["LOGO"].fillna("") if "LOGO" in df_f.columns else "",
                     "№": pd.to_numeric(df_f["RANK"], errors="coerce").fillna(0).astype(int),
@@ -629,14 +579,9 @@ with tab_rating:
                     "Категории CMC": df_f["CATEGORIES"].fillna("—")
                                      if "CATEGORIES" in df_f.columns else "—",
                     "Дата размещения": df_f["DATE_ADDED"].map(fmt_date_ru),
-                    "Возраст, лет": df_f["DATE_ADDED"].map(fmt_age_ru),
                     "Рыночная цена": df_f["PRICE"].map(lambda v: fmt_price_ru(v, currency)),
                     "Цена на экстремуме": df_f["EXT_PRICE"].map(lambda v: fmt_price_ru(v, currency)),
-                    "Сила актива, %": df_f["strength"].map(fmt_strength_emoji),
-                    "Капитализация": df_f["MARKET_CAP"].map(lambda v: fmt_price_ru(v, currency))
-                                     if "MARKET_CAP" in df_f.columns else "—",
-                    "Объём 24ч": df_f["VALTODAY"].map(lambda v: fmt_price_ru(v, currency))
-                                 if "VALTODAY" in df_f.columns else "—",
+                    "Сила актива, %": _strength_disp,
                     "W формация": df_f["w_form"],
                     "Сумма баллов": df_f["total_score"].astype(int),
                 })
@@ -644,28 +589,10 @@ with tab_rating:
                              height=700, hide_index=True)
 
                 st.caption(
-                    "Баллы (макс. 600): Ранг CMC (1→100, 2→99, …, 100→1, 101+→0) + "
-                    "W (вверх=100, рейндж=50, вниз=0) + "
-                    "Сила vs BTC (>0 → 100, ≤0 → 0) + "
-                    "Доступность (дешёвая → 100) + "
-                    "Капитализация (большая → 100) + "
-                    "Возраст (старая → 100). "
-                    "Ранг-баллы (цена/капа/возраст): round(100 × (N − rank) / (N − 1))."
+                    "Баллы: Ранг (rank 1 = 100, rank 2 = 99, …) + "
+                    "W (вверх=100, рейндж=50, вниз=0, нет данных=0) + "
+                    "Сила (>0 = 100, <0 = 0, нет данных=0). Максимум 300."
                 )
-
-                with st.expander("Разбивка баллов по критериям"):
-                    breakdown = pd.DataFrame({
-                        "№": pd.to_numeric(df_f["RANK"], errors="coerce").fillna(0).astype(int),
-                        "Тикер": df_f["SECID"].astype(str),
-                        "Ранг CMC": df_f["score_rank"].astype(int),
-                        "W": df_f["score_w"].astype(int),
-                        "Сила vs BTC": df_f["score_strength"].astype(int),
-                        "Доступность": df_f["score_afford"].astype(int),
-                        "Капитализация": df_f["score_mcap"].astype(int),
-                        "Возраст": df_f["score_age"].astype(int),
-                        "Сумма": df_f["total_score"].astype(int),
-                    })
-                    st.dataframe(breakdown, width="stretch", height=400, hide_index=True)
 
 
 # ---------- КАЛЬКУЛЯТОР ----------
@@ -698,8 +625,6 @@ with tab_calc:
                              if "CATEGORIES" in df_ref.columns else "—",
             "Дата размещения": df_ref["DATE_ADDED"].map(fmt_date_ru)
                                if "DATE_ADDED" in df_ref.columns else "—",
-            "Возраст, лет": df_ref["DATE_ADDED"].map(fmt_age_ru)
-                            if "DATE_ADDED" in df_ref.columns else "—",
             "Рыночная цена": df_ref["PRICE"].map(lambda v: fmt_price_ru(v, currency)),
             "Цена на экстремуме": df_ref["EXT_PRICE"].map(lambda v: fmt_price_ru(v, currency)),
             "W формация": df_ref["w_form"],
