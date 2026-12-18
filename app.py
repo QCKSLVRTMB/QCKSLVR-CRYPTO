@@ -11,7 +11,6 @@ from core import state, storage
 from core.cmc_historical import fetch_cmc_current_snapshot, fetch_cmc_historical_map
 from core.config import APP_TITLE, CURRENCIES
 from core.ranking import calc_ranking
-from core.w_pattern import build_w_forms
 from ui.theme import inject_css
 
 st.set_page_config(page_title=APP_TITLE, layout="wide", initial_sidebar_state="expanded")
@@ -68,7 +67,6 @@ def fmt_pct_ru(value) -> str:
 
 
 def fmt_strength_emoji(value, has_data: bool = True) -> str:
-    """Сила актива: '—' если нет данных о цене на экстремуме; иначе emoji + %."""
     if not has_data:
         return "—"
     try:
@@ -197,7 +195,7 @@ def load_market_data(ext_date: str, currency: str, old_map_items: tuple) -> pd.D
         ext_date_iso = ext_date
 
     try:
-        ext_map = fetch_cmc_historical_map(ext_date_iso, convert=currency) or {}
+        ext_map = fetch_cmc_historical_map(ext_date_iso, convert=currency, max_coins=1000) or {}
     except Exception as e:
         st.warning(f"CMC historical ({ext_date_iso}): {e}")
         ext_map = {}
@@ -220,17 +218,10 @@ def load_market_data(ext_date: str, currency: str, old_map_items: tuple) -> pd.D
 
     if not ext_map:
         st.warning(f"Исторические цены на {ext_date_iso} ({currency}) не получены.")
+    else:
+        st.info(f"Цен на экстремум загружено: {len(ext_map)}")
+
     return df_current
-
-
-@st.cache_data(ttl=3600, show_spinner="Расчёт W-формаций по CMC OHLC (топ-30 монет)...")
-def load_w_forms(ticker_id_pairs: tuple, days_back: int = 180) -> dict:
-    df_w = pd.DataFrame(list(ticker_id_pairs), columns=["SECID", "CMC_ID"])
-    try:
-        return build_w_forms(df_w, days_back=days_back, max_coins=30, max_workers=8)
-    except Exception as e:
-        st.warning(f"Ошибка расчёта W-формаций: {e}")
-        return {}
 
 
 def _sync(key: str, gkey: str) -> None:
@@ -308,16 +299,6 @@ with st.sidebar:
     )
 
     st.checkbox(
-        "Рассчитать W-формы по OHLC CMC (медленно)",
-        value=bool(G.get("calc_ohlc", False)),
-        key="sb_calc_ohlc",
-        on_change=_sync,
-        args=("sb_calc_ohlc", "calc_ohlc"),
-        help="Если файл W не загружен — посчитать формации по OHLC CMC (топ-30). "
-             "~5–10 сек. Остальные монеты получат «—» и 0 баллов за W.",
-    )
-
-    st.checkbox(
         "Мобильный вид",
         value=bool(G.get("mobile_view", False)),
         key="sb_mobile",
@@ -355,15 +336,11 @@ _tickers = (
     else ()
 )
 
-# W-формации: файл → OHLC (по чекбоксу) → пусто
+# W-формации: только из файла (OHLC-расчёт отключён)
 _w_file = st.session_state.get("w_forms_from_file", {})
 if w_file is not None and _w_file:
     _w_forms = dict(_w_file)
     _w_source = "файл"
-elif G.get("calc_ohlc", False) and not df_stocks.empty and "CMC_ID" in df_stocks.columns:
-    _pairs = tuple(zip(df_stocks["SECID"].astype(str), df_stocks["CMC_ID"]))
-    _w_forms = load_w_forms(_pairs, days_back=180)
-    _w_source = "CMC OHLC (топ-30)"
 else:
     _w_forms = {}
     _w_source = "нет данных (прикрепите W файл)"
@@ -439,14 +416,12 @@ with tab_rating:
         if df_ranked.empty:
             st.warning("Рейтинг пуст: RANK отсутствует в данных CMC.")
         else:
-            # W для отображения: пусто → «—»
             df_ranked["w_form"] = (
                 df_ranked["w_form_raw"].fillna("").replace("", "—")
                 if "w_form_raw" in df_ranked.columns
                 else "—"
             )
 
-            # Дата размещения для фильтра
             if "DATE_ADDED" in df_ranked.columns:
                 _dates = pd.to_datetime(df_ranked["DATE_ADDED"], errors="coerce", utc=True)
                 _dates = _dates.dt.tz_localize(None).dt.normalize()
