@@ -6,11 +6,10 @@ import pandas as pd
 import streamlit as st
 
 from core import state, storage
-from core.candles import get_current_market_snapshot
-from core.cmc_historical import fetch_cmc_historical_map
+from core.cmc_historical import fetch_cmc_current_snapshot, fetch_cmc_historical_map
 from core.config import APP_TITLE, CURRENCIES
 from core.ranking import calc_ranking
-from core.w_pattern import build_w_forms, BYBIT_QUOTE_MAP
+from core.w_pattern import build_w_forms
 from ui.theme import inject_css
 
 st.set_page_config(page_title=APP_TITLE, layout="wide", initial_sidebar_state="expanded")
@@ -21,25 +20,20 @@ G = S["global"]
 
 
 # ============================================================
-# Загрузка рыночных данных
-#   текущие цены — Bybit (get_current_market_snapshot)
-#   EXT_PRICE     — CMC historical на дату экстремума
+# Загрузка рыночных данных — ВСЁ из CMC
+#   текущая цена  → CMC listing
+#   цена на экстремум → CMC historical listing
 # ============================================================
-@st.cache_data(ttl=3600, show_spinner="Загрузка рыночных данных...")
+@st.cache_data(ttl=3600, show_spinner="Загрузка данных CMC...")
 def load_market_data(ext_date: str) -> pd.DataFrame:
-    """
-    current_df: SECID, SHORTNAME, PRICE, VALTODAY, CHANGE_24H  (Bybit)
-    EXT_PRICE:  цена CMC на дату экстремума (SECID → PRICE)
-    """
-    current_df = get_current_market_snapshot()
-    if current_df.empty:
-        return current_df
+    df_current = fetch_cmc_current_snapshot(convert="USD")
+    if df_current.empty:
+        return df_current
 
-    # dd.mm.yyyy → yyyy-mm-dd
     try:
         ext_date_iso = datetime.strptime(ext_date, "%d.%m.%Y").strftime("%Y-%m-%d")
     except ValueError:
-        ext_date_iso = ext_date  # уже ISO
+        ext_date_iso = ext_date
 
     try:
         ext_map = fetch_cmc_historical_map(ext_date_iso, convert="USD") or {}
@@ -47,46 +41,33 @@ def load_market_data(ext_date: str) -> pd.DataFrame:
         st.warning(f"CMC historical ({ext_date_iso}): {e}")
         ext_map = {}
 
-    def _ext_price(ticker: str) -> float:
-        t = str(ticker).upper()
-        val = ext_map.get(t) or 0.0
-        try:
-            return float(val)
-        except (TypeError, ValueError):
-            return 0.0
-
-    current_df = current_df.copy()
-    current_df["EXT_PRICE"] = current_df["SECID"].map(_ext_price)
-    return current_df
+    df_current = df_current.copy()
+    df_current["EXT_PRICE"] = df_current["SECID"].map(
+        lambda t: float(ext_map.get(str(t).upper(), 0.0))
+    )
+    return df_current
 
 
 # ============================================================
-# W-формации — считаются по D1-свечам Bybit (без Excel)
+# W-формации — по OHLC CMC (топ-N по капитализации)
 # ============================================================
-@st.cache_data(ttl=3600, show_spinner="Расчёт W-формаций по Bybit...")
-def load_w_forms(tickers_tuple: tuple, base_currency: str, days_back: int = 180) -> dict:
+@st.cache_data(ttl=3600, show_spinner="Расчёт W-формаций по CMC OHLC...")
+def load_w_forms(ticker_id_pairs: tuple, days_back: int = 180) -> dict:
+    df_w = pd.DataFrame(list(ticker_id_pairs), columns=["SECID", "CMC_ID"])
     try:
-        return build_w_forms(
-            list(tickers_tuple),
-            base_currency=base_currency,
-            days_back=days_back,
-            interval="1d",
-        )
+        return build_w_forms(df_w, days_back=days_back, max_coins=150, max_workers=8)
     except Exception as e:
         st.warning(f"Ошибка расчёта W-формаций: {e}")
-        return {t: "рейндж" for t in tickers_tuple}
+        return {t[0]: "рейндж" for t in ticker_id_pairs}
 
 
 df_stocks = load_market_data(G["extreme_date"])
 
-if not df_stocks.empty:
-    _tickers = tuple(df_stocks["SECID"].dropna().astype(str).str.upper().unique())
+if not df_stocks.empty and "CMC_ID" in df_stocks.columns:
+    _pairs = tuple(zip(df_stocks["SECID"].astype(str), df_stocks["CMC_ID"]))
+    _w_forms = load_w_forms(_pairs, days_back=180)
 else:
-    _tickers = ()
-
-_base_curr = (G.get("currency") or "USDT").upper()
-_quote = BYBIT_QUOTE_MAP.get(_base_curr, "USDT")
-_w_forms = load_w_forms(_tickers, _quote) if _tickers else {}
+    _w_forms = {}
 
 if G.get("w_formations") != _w_forms:
     state.set_global("w_formations", _w_forms)
@@ -143,11 +124,11 @@ with st.sidebar:
     )
 
     st.divider()
-    st.caption(f"Пара для Bybit: `*{_quote}`")
+    st.caption(f"Тикеров загружено: **{len(df_stocks)}**")
     st.caption(f"W-формаций рассчитано: **{len(_w_forms)}**")
 
     if _w_forms:
-        with st.expander("Показать W-формации"):
+        with st.expander("Показать W-формации (топ-150)"):
             st.dataframe(
                 pd.DataFrame(
                     sorted(_w_forms.items()),
@@ -188,7 +169,7 @@ with tab_market:
         ]
         st.dataframe(df_stocks[cols].head(100), use_container_width=True)
     else:
-        st.warning("Не удалось загрузить данные рынка.")
+        st.warning("Не удалось загрузить данные CMC.")
 
 with tab_rating:
     st.subheader("Рейтинг силы активов")
