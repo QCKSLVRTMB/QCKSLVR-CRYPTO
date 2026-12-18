@@ -6,7 +6,7 @@ from datetime import datetime
 from core import state, storage
 from core.config import APP_TITLE, CURRENCIES
 from core.cmc_historical import fetch_cmc_historical_snapshot
-from core.candles import fetch_current_prices # Предполагаем, что эта функция есть в candles.py
+from core.candles import get_current_market_snapshot
 from ui.theme import inject_css, seg
 
 st.set_page_config(page_title=APP_TITLE, layout="wide", initial_sidebar_state="expanded")
@@ -20,17 +20,14 @@ G = S["global"]
 # ============================================================
 @st.cache_data(ttl=3600, show_spinner="Загрузка рыночных данных...")
 def load_market_data():
-    # 1. Исторические данные за дату экстремума (для расчёта силы)
+    # 1. Исторические данные за дату экстремума
     ext_date = G["extreme_date"]
     hist_snapshot = fetch_cmc_historical_snapshot(ext_date)
     
-    # 2. Текущие данные (берём топ-300 с Binance или другого бесплатного источника для актуальных цен)
-    # Для простоты здесь заглушка: в реальном файле здесь будет вызов fetch_current_prices()
-    # который вернет DataFrame с колонками: SECID, SHORTNAME, PRICE, MCAP, VALTODAY
-    from core.candles import get_current_market_snapshot
+    # 2. Текущие данные с Binance
     current_df = get_current_market_snapshot()
     
-    # Объединяем: добавляем историческую цену в текущий датафрейм для удобства
+    # Объединяем: добавляем историческую цену
     current_df["EXT_PRICE"] = current_df["SECID"].map(lambda x: hist_snapshot.get(x, 0.0))
     return current_df
 
@@ -47,7 +44,7 @@ def _sync_extreme():
     try:
         datetime.strptime(val, "%d.%m.%Y")
         state.set_global("extreme_date", val)
-        st.cache_data.clear() # Очищаем кэш при смене даты
+        st.cache_data.clear()
         st.rerun()
     except ValueError:
         st.error("Формат даты: DD.MM.YYYY")
@@ -77,8 +74,6 @@ with st.sidebar:
         if st.session_state.get("_w_hash") != _h:
             try:
                 xls = pd.ExcelFile(w_file)
-                # Используем ваш существующий парсер _parse_w_any
-                from app import _parse_w_any 
                 new_w = _parse_w_any(xls)
                 if new_w:
                     state.set_global("w_formations", new_w)
@@ -99,32 +94,48 @@ with st.sidebar:
                            mime="application/json")
 
 # ============================================================
-# Вкладки (упрощённый набор)
+# Вкладки
 # ============================================================
 tab_market, tab_rating, tab_calc = st.tabs(["Обзор рынка", "Рейтинг силы", "Калькулятор сделок"])
 
 with tab_market:
     st.subheader("Обзор рынка")
-    st.dataframe(df_stocks[["SECID", "SHORTNAME", "PRICE", "EXT_PRICE", "MCAP"]].head(50), use_container_width=True)
+    if not df_stocks.empty:
+        st.dataframe(
+            df_stocks[["SECID", "SHORTNAME", "PRICE", "EXT_PRICE", "VALTODAY", "CHANGE_24H"]].head(100),
+            use_container_width=True
+        )
+    else:
+        st.warning("Не удалось загрузить данные рынка.")
 
 with tab_rating:
     st.subheader("Рейтинг силы активов")
     if not df_stocks.empty:
         from core.ranking import calc_ranking
-        # Находим цену BTC на экстремум и сейчас
-        btc_ext = df_stocks[df_stocks["SECID"] == "BTC"]["EXT_PRICE"].values[0] if "BTC" in df_stocks["SECID"].values else 16500.0
-        btc_curr = df_stocks[df_stocks["SECID"] == "BTC"]["PRICE"].values[0] if "BTC" in df_stocks["SECID"].values else 44000.0
+        
+        # Находим цену BTC
+        btc_row = df_stocks[df_stocks["SECID"] == "BTC"]
+        if not btc_row.empty:
+            btc_ext = btc_row["EXT_PRICE"].values[0]
+            btc_curr = btc_row["PRICE"].values[0]
+        else:
+            btc_ext = 16500.0
+            btc_curr = 44000.0
         
         df_ranked = calc_ranking(df_stocks, G["w_formations"], G["extreme_date"], btc_ext, btc_curr)
-        
-        # Сортировка по总分, затем по объёму
         df_ranked = df_ranked.sort_values(by=["total_score", "VALTODAY"], ascending=[False, False])
         
-        st.dataframe(df_ranked[["SECID", "SHORTNAME", "PRICE", "EXT_PRICE", "rel_strength", "score_w", "score_strength", "total_score"]], use_container_width=True)
+        st.dataframe(
+            df_ranked[["SECID", "SHORTNAME", "PRICE", "EXT_PRICE", "rel_strength", 
+                      "score_w", "score_strength", "total_score"]].head(100),
+            use_container_width=True
+        )
+    else:
+        st.warning("Не удалось загрузить данные для рейтинга.")
 
 with tab_calc:
     st.subheader("Калькулятор сделок")
-    st.info("Здесь будет интегрирован trade_planner.py с графиками Binance и кластерами объёмов.")
+    st.info("Модуль калькулятора сделок будет добавлен в следующей версии.")
 
 # ============================================================
 # Экспорт
@@ -135,3 +146,53 @@ if st.session_state.get("_export_requested"):
     st.rerun()
 
 state.autosave()
+
+
+# ============================================================
+# Парсер W-формаций
+# ============================================================
+import re
+
+_TICKER_RE = re.compile(r"^[\w$.\-]{1,20}$", re.UNICODE)
+_W_ALIASES = {
+    "вверх": "вверх", "up": "вверх", "рост": "вверх",
+    "вниз": "вниз", "down": "вниз", "падение": "вниз",
+    "рейндж": "рейндж", "range": "рейндж", "боковик": "рейндж", "flat": "рейндж",
+}
+
+
+def _parse_w_any(xls: pd.ExcelFile) -> dict:
+    sheet_name = "W-формации" if "W-формации" in xls.sheet_names else xls.sheet_names[0]
+    df_w = pd.read_excel(xls, sheet_name=sheet_name, header=None)
+    direction_idx = None
+    for i in range(df_w.shape[1]):
+        vals = df_w.iloc[:, i].dropna().astype(str).str.lower().str.strip()
+        if vals.isin(set(_W_ALIASES.keys())).any():
+            direction_idx = i
+            break
+    if direction_idx is None:
+        return {}
+    ticker_idx = -1
+    if direction_idx > 0:
+        left_col = df_w.iloc[:, direction_idx - 1].dropna().astype(str)
+        if left_col.str.match(r"^[\w$.\-]{1,20}$", na=False).any():
+            ticker_idx = direction_idx - 1
+    if ticker_idx == -1 and direction_idx < df_w.shape[1] - 1:
+        right_col = df_w.iloc[:, direction_idx + 1].dropna().astype(str)
+        if right_col.str.match(r"^[\w$.\-]{1,20}$", na=False).any():
+            ticker_idx = direction_idx + 1
+    if ticker_idx == -1:
+        return {}
+    result = {}
+    for _, row in df_w.iterrows():
+        t_raw = row.iloc[ticker_idx]
+        d_raw = row.iloc[direction_idx]
+        if pd.isna(t_raw) or pd.isna(d_raw):
+            continue
+        ticker = str(t_raw).strip().upper()
+        if not _TICKER_RE.match(ticker):
+            continue
+        direction = str(d_raw).strip().lower()
+        if direction in _W_ALIASES:
+            result[ticker] = _W_ALIASES[direction]
+    return result
