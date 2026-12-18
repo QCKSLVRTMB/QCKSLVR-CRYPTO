@@ -40,13 +40,13 @@ def _batch_extreme_closes(symbols: list[str], date_str: str) -> dict[str, float]
 
 
 # ============================================================
-# Загрузка рыночных данных (без CMC — историческое закрытие через Bybit)
+# Загрузка рыночных данных (Bybit, без CMC)
 # ============================================================
 @st.cache_data(ttl=3600, show_spinner="Загрузка рыночных данных...")
 def load_market_data(ext_date: str) -> pd.DataFrame:
     """
     Текущие котировки + цена закрытия на дату экстремума.
-    Источник: Bybit (get_current_market_snapshot + fetch_extreme_close по циклу).
+    Источник: Bybit (get_current_market_snapshot + fetch_extreme_close).
     CMC не используется.
     """
     current_df = get_current_market_snapshot()
@@ -57,7 +57,7 @@ def load_market_data(ext_date: str) -> pd.DataFrame:
     try:
         ext_date_iso = datetime.strptime(ext_date, "%d.%m.%Y").strftime("%Y-%m-%d")
     except ValueError:
-        ext_date_iso = ext_date  # уже в ISO или другом формате
+        ext_date_iso = ext_date
 
     tickers = current_df["SECID"].dropna().astype(str).str.upper().unique().tolist()
     symbols = [t if t.endswith("USDT") else f"{t}USDT" for t in tickers]
@@ -141,7 +141,7 @@ with st.sidebar:
         value=G.get("extreme_date", "27.11.2022"),
         key="sb_extreme",
         on_change=_sync_extreme,
-        help="Цена закрытия W-свечи на эту дату (источник: Bybit, без CMC)",
+        help="Цена закрытия W-свечи на эту дату (источник: Bybit)",
     )
 
     curr_val = G.get("currency", "USDT")
