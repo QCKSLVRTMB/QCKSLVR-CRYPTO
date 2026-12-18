@@ -1,7 +1,7 @@
 from __future__ import annotations
 import pandas as pd
 from core import state
-from core.candles import fetch_many_extreme_closes
+from core.cmc_historical import get_extreme_price
 from core.config import DEFAULT_W_FORMATIONS
 
 
@@ -22,18 +22,22 @@ def calc_ranking(
     df["score_w"] = df["w_form"].map(w_scores).fillna(0)
 
     # 2. Сила vs BTC
-    closes = fetch_many_extreme_closes(df["SECID"].tolist(), extreme_date)
     btc_chg = (btc_curr / btc_ext - 1) if btc_ext > 0 else 0.0
 
     def rel_strength(row):
-        ext = closes.get(row["SECID"], 0.0)
-        if row["PRICE"] > 0 and ext > 0:
-            return ((row["PRICE"] / ext - 1) - btc_chg) * 100
+        symbol = row["SECID"]
+        # Берем цену из исторического снимка CMC
+        ext_price = get_extreme_price(symbol, extreme_date)
+        
+        curr_price = row["PRICE"]
+        if curr_price > 0 and ext_price > 0:
+            stock_chg = (curr_price / ext_price - 1)
+            return (stock_chg - btc_chg) * 100
         return 0.0
 
     df["rel_strength"] = df.apply(rel_strength, axis=1)
 
-    # Шкала: >0 → 100, -5%..0 → 50, <-5% → 0
+    # Шкала силы: >0 → 100, -5%..0 → 50, <-5% → 0
     def score_strength(v):
         if v > 0:   return 100
         if v >= -5: return 50
@@ -47,7 +51,6 @@ def calc_ranking(
 
 
 def get_asset_color(rel_strength: float, total_score: int) -> str:
-    """Цвет строки в таблице рейтинга."""
     if total_score >= 150 and rel_strength > 0:
         return "green"
     if total_score >= 100:
