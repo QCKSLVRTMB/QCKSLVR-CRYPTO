@@ -1,7 +1,9 @@
 from __future__ import annotations
+
 import hashlib
 import time
 import streamlit as st
+
 from core import storage
 from core.config import DEFAULT_GLOBAL
 
@@ -46,7 +48,6 @@ def ticker(name: str) -> dict:
 
 
 def _hash(state: dict) -> str:
-    # Хэшируем без saved_at, чтобы не триггерить сохранение каждую секунду
     payload = {k: v for k, v in state.items() if k != "saved_at"}
     return hashlib.md5(storage.dumps(payload, pretty=False).encode()).hexdigest()
 
