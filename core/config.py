@@ -3,16 +3,16 @@ from __future__ import annotations
 SCHEMA_VERSION = 6
 APP_TITLE = "Калькулятор криптовалют QCKSLVR"
 
-# Экстремум по умолчанию — годовой минимум BTC
-DEFAULT_EXTREME_DATE = "13.04.2025"
+# Новый экстремум по вашему запросу
+DEFAULT_EXTREME_DATE = "27.11.2022"
 
 # Валюты для отображения
-CURRENCIES = ["USDT", "USD", "BTC", "ETH", "RUB"]
+CURRENCIES = ["USDT", "USD", "RUB"]
 DEFAULT_CURRENCY = "USDT"
 
 # Таймфреймы (без rangebreaks — рынок 24/7)
 INTERVALS = {
-    "W":  {"interval": "1w", "days_back": 3650, "is_intraday": False, "label": "W (Недели)"},
+    "W":  {"interval": "1w", "days_back": 1000, "is_intraday": False, "label": "W (Недели)"},
     "D1": {"interval": "1d", "days_back": 730,  "is_intraday": False, "label": "D1 (Дни)"},
     "H1": {"interval": "1h", "days_back": 730,  "is_intraday": True,  "label": "H1 (Часы)"},
 }
@@ -44,20 +44,17 @@ CATEGORY_META = {
 }
 DEFAULT_CATEGORIES = list(CATEGORY_META.keys())
 
-# W-формации по умолчанию (пусто — заполняется из Excel)
 DEFAULT_W_FORMATIONS = {}
 
 # Глобальное состояние по умолчанию
 DEFAULT_GLOBAL = {
-    "extreme_date":  DEFAULT_EXTREME_DATE,
-    "currency":      DEFAULT_CURRENCY,
-    "mobile_view":   False,
-    "active_tickers": [],
-    "w_formations":  DEFAULT_W_FORMATIONS,
-    "category_weights": {cat: 0 for cat in DEFAULT_CATEGORIES},
+    "extreme_date":      DEFAULT_EXTREME_DATE,
+    "currency":          DEFAULT_CURRENCY,
+    "mobile_view":       False,
+    "active_tickers":    [],
+    "w_formations":      DEFAULT_W_FORMATIONS,
+    "category_weights":  {cat: 0 for cat in DEFAULT_CATEGORIES},
 }
 
-# Фильтры CMC
-CMC_TOP_N = 500            # сколько монет грузить в рейтинг
-CMC_MIN_MCAP = 10_000_000  # мин. капитализация $10M
-CMC_MIN_VOL_24H = 1_000_000  # мин. объём 24ч $1M
+# Фильтры для первоначальной загрузки (чтобы не парсить 10 000 монет)
+CMC_HISTORICAL_LIMIT = 300  # Берём топ-300 с исторической страницы
