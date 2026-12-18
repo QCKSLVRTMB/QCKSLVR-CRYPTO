@@ -6,7 +6,7 @@ import pandas as pd
 import streamlit as st
 
 from core import state, storage
-from core.candles import get_current_market_snapshot, fetch_many_extreme_closes
+from core.candles import get_current_market_snapshot, fetch_extreme_close
 from core.config import APP_TITLE, CURRENCIES
 from core.ranking import calc_ranking
 from core.w_pattern import build_w_forms, BYBIT_QUOTE_MAP
@@ -20,13 +20,33 @@ G = S["global"]
 
 
 # ============================================================
+# Пакетная обёртка над fetch_extreme_close
+# (в core/candles.py нет fetch_many_extreme_closes — обходимся циклом)
+# ============================================================
+def _batch_extreme_closes(symbols: list[str], date_str: str) -> dict[str, float]:
+    """
+    Возвращает {symbol: close} на дату экстремума.
+    Проблемные символы молча пропускаются, чтобы одна монета не роняла приложение.
+    """
+    result: dict[str, float] = {}
+    for sym in symbols:
+        try:
+            val = fetch_extreme_close(sym, date_str)
+            if val is not None:
+                result[sym] = float(val)
+        except Exception:
+            continue
+    return result
+
+
+# ============================================================
 # Загрузка рыночных данных (без CMC — историческое закрытие через Bybit)
 # ============================================================
 @st.cache_data(ttl=3600, show_spinner="Загрузка рыночных данных...")
 def load_market_data(ext_date: str) -> pd.DataFrame:
     """
     Текущие котировки + цена закрытия на дату экстремума.
-    Источник: Bybit (get_current_market_snapshot + fetch_many_extreme_closes).
+    Источник: Bybit (get_current_market_snapshot + fetch_extreme_close по циклу).
     CMC не используется.
     """
     current_df = get_current_market_snapshot()
@@ -43,7 +63,7 @@ def load_market_data(ext_date: str) -> pd.DataFrame:
     symbols = [t if t.endswith("USDT") else f"{t}USDT" for t in tickers]
 
     try:
-        ext_map = fetch_many_extreme_closes(symbols, ext_date_iso) or {}
+        ext_map = _batch_extreme_closes(symbols, ext_date_iso) or {}
     except Exception as e:
         st.warning(f"Bybit: не удалось получить экстремумы на {ext_date_iso}: {e}")
         ext_map = {}
