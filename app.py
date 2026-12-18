@@ -6,7 +6,8 @@ import pandas as pd
 import streamlit as st
 
 from core import state, storage
-from core.candles import get_current_market_snapshot, fetch_extreme_close
+from core.candles import get_current_market_snapshot
+from core.cmc_historical import fetch_cmc_historical_map
 from core.config import APP_TITLE, CURRENCIES
 from core.ranking import calc_ranking
 from core.w_pattern import build_w_forms, BYBIT_QUOTE_MAP
@@ -20,58 +21,35 @@ G = S["global"]
 
 
 # ============================================================
-# Пакетная обёртка над fetch_extreme_close
-# (в core/candles.py нет fetch_many_extreme_closes — обходимся циклом)
-# ============================================================
-def _batch_extreme_closes(symbols: list[str], date_str: str) -> dict[str, float]:
-    """
-    Возвращает {symbol: close} на дату экстремума.
-    Проблемные символы молча пропускаются, чтобы одна монета не роняла приложение.
-    """
-    result: dict[str, float] = {}
-    for sym in symbols:
-        try:
-            val = fetch_extreme_close(sym, date_str)
-            if val is not None:
-                result[sym] = float(val)
-        except Exception:
-            continue
-    return result
-
-
-# ============================================================
-# Загрузка рыночных данных (Bybit, без CMC)
+# Загрузка рыночных данных
+#   текущие цены — Bybit (get_current_market_snapshot)
+#   EXT_PRICE     — CMC historical на дату экстремума
 # ============================================================
 @st.cache_data(ttl=3600, show_spinner="Загрузка рыночных данных...")
 def load_market_data(ext_date: str) -> pd.DataFrame:
     """
-    Текущие котировки + цена закрытия на дату экстремума.
-    Источник: Bybit (get_current_market_snapshot + fetch_extreme_close).
-    CMC не используется.
+    current_df: SECID, SHORTNAME, PRICE, VALTODAY, CHANGE_24H  (Bybit)
+    EXT_PRICE:  цена CMC на дату экстремума (SECID → PRICE)
     """
     current_df = get_current_market_snapshot()
     if current_df.empty:
         return current_df
 
-    # dd.mm.yyyy → yyyy-mm-dd (Bybit ждёт ISO)
+    # dd.mm.yyyy → yyyy-mm-dd
     try:
         ext_date_iso = datetime.strptime(ext_date, "%d.%m.%Y").strftime("%Y-%m-%d")
     except ValueError:
-        ext_date_iso = ext_date
-
-    tickers = current_df["SECID"].dropna().astype(str).str.upper().unique().tolist()
-    symbols = [t if t.endswith("USDT") else f"{t}USDT" for t in tickers]
+        ext_date_iso = ext_date  # уже ISO
 
     try:
-        ext_map = _batch_extreme_closes(symbols, ext_date_iso) or {}
+        ext_map = fetch_cmc_historical_map(ext_date_iso, convert="USD") or {}
     except Exception as e:
-        st.warning(f"Bybit: не удалось получить экстремумы на {ext_date_iso}: {e}")
+        st.warning(f"CMC historical ({ext_date_iso}): {e}")
         ext_map = {}
 
     def _ext_price(ticker: str) -> float:
         t = str(ticker).upper()
-        sym = t if t.endswith("USDT") else f"{t}USDT"
-        val = ext_map.get(sym) or ext_map.get(t) or 0.0
+        val = ext_map.get(t) or 0.0
         try:
             return float(val)
         except (TypeError, ValueError):
@@ -110,7 +88,6 @@ _base_curr = (G.get("currency") or "USDT").upper()
 _quote = BYBIT_QUOTE_MAP.get(_base_curr, "USDT")
 _w_forms = load_w_forms(_tickers, _quote) if _tickers else {}
 
-# Сохраняем в state, только если изменилось (иначе лишний autosave на каждый rerun)
 if G.get("w_formations") != _w_forms:
     state.set_global("w_formations", _w_forms)
 
@@ -141,7 +118,7 @@ with st.sidebar:
         value=G.get("extreme_date", "27.11.2022"),
         key="sb_extreme",
         on_change=_sync_extreme,
-        help="Цена закрытия W-свечи на эту дату (источник: Bybit)",
+        help="Цены на эту дату берутся с CMC Historical",
     )
 
     curr_val = G.get("currency", "USDT")
