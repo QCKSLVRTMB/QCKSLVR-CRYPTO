@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-import math
+from typing import Callable
+
 import pandas as pd
 import streamlit as st
 
@@ -9,29 +10,24 @@ import streamlit as st
 # ============================================================
 CSS = """
 <style>
-/* Скрываем стандартный хедер Streamlit и отступы */
 #MainMenu {visibility: hidden;}
 footer {visibility: hidden;}
 header {visibility: hidden;}
 .block-container {padding-top: 2rem; padding-bottom: 3rem;}
 
-/* Кастомный скроллбар */
 ::-webkit-scrollbar {width: 8px; height: 8px;}
 ::-webkit-scrollbar-track {background: #0f172a; border-radius: 4px;}
 ::-webkit-scrollbar-thumb {background: #334155; border-radius: 4px;}
 ::-webkit-scrollbar-thumb:hover {background: #475569;}
 
-/* Улучшенные таблицы */
 div[data-testid="stDataFrame"] {border-radius: 8px; border: 1px solid #e2e8f0;}
 
-/* Цвета для бейджей и текста */
 .text-green {color: #16a34a; font-weight: 600;}
 .text-red {color: #dc2626; font-weight: 600;}
 .text-yellow {color: #d97706; font-weight: 600;}
 .text-blue {color: #1976D2; font-weight: 600;}
 .text-gray {color: #64748b;}
 
-/* Стили для карточек метрик */
 .metric-card {
     background-color: #ffffff;
     border: 1px solid #e2e8f0;
@@ -41,6 +37,7 @@ div[data-testid="stDataFrame"] {border-radius: 8px; border: 1px solid #e2e8f0;}
 }
 </style>
 """
+
 
 def inject_css():
     """Внедряет кастомные CSS стили в приложение."""
@@ -58,22 +55,16 @@ def fmt_ru(v: float | int | None, decimals: int = 2) -> str:
         v = float(v)
     except (TypeError, ValueError):
         return str(v)
-    
+
     if decimals == 0:
         return f"{int(v):,}".replace(",", " ")
-    
-    # Форматируем с разделителем тысяч, затем меняем точку на запятую
+
     formatted = f"{v:,.{decimals}f}".replace(",", "X").replace(".", ",").replace("X", " ")
     return formatted
 
 
 def fmt_price(v: float | int | None) -> str:
-    """
-    Адаптивное форматирование цены криптовалюты.
-    BTC ($60k+) -> 2 знака
-    ETH/SOL ($10-$1k) -> 4 знака
-    Мемкоины ($0.000...) -> до 8 знаков
-    """
+    """Адаптивное форматирование цены криптовалюты."""
     if v is None or (isinstance(v, float) and pd.isna(v)):
         return "—"
     try:
@@ -90,7 +81,6 @@ def fmt_price(v: float | int | None) -> str:
     elif v >= 0.01:
         return fmt_ru(v, 6)
     else:
-        # Для микро-капитализаций (PEPE, SHIB) показываем до 8-10 значащих цифр
         return fmt_ru(v, 8)
 
 
@@ -102,7 +92,7 @@ def fmt_pct(v: float | int | None, decimals: int = 2) -> str:
         v = float(v)
     except (TypeError, ValueError):
         return str(v)
-    
+
     sign = "+" if v > 0 else ""
     return f"{sign}{fmt_ru(v, decimals)}%"
 
@@ -119,30 +109,36 @@ def get_color_class(value: float, threshold: float = 0.0) -> str:
 # ============================================================
 # UI КОМПОНЕНТЫ
 # ============================================================
-def seg(label: str, options: list, key: str, default: str = None, fmt: callable = None) -> str:
+def seg(label: str, options: list, key: str,
+        default: str | None = None,
+        fmt: Callable | None = None) -> str | None:
     """
-    Обертка над st.segmented_control для выбора одного значения из списка.
-    Если Streamlit < 1.33, fallback на st.radio (горизонтальный).
+    Обертка над st.segmented_control.
+    Возвращает None, если пользователь снял выбор.
     """
-    if fmt:
-        labels = [fmt(opt) for opt in options]
-    else:
-        labels = options
-        
-    # Используем нативный segmented_control (доступен с Streamlit 1.33.0)
-    # requirements.txt указывает >=1.40.0, так что это безопасно
+    labels = [fmt(opt) for opt in options] if fmt else list(options)
+
+    default_label = None
+    if default is not None:
+        if fmt and default in options:
+            default_label = labels[options.index(default)]
+        elif default in labels:
+            default_label = default
+    if default_label is None and labels:
+        default_label = labels[0]
+
     selected = st.segmented_control(
         label,
         options=labels,
-        default=default or labels[0],
+        default=default_label,
         key=key,
-        label_visibility="collapsed" if label == "" else "visible"
+        label_visibility="collapsed" if label == "" else "visible",
     )
-    
-    # Возвращаем оригинальное значение из options, а не отформатированное
+
+    if selected is None:
+        return None
     if fmt:
-        idx = labels.index(selected)
-        return options[idx]
+        return options[labels.index(selected)]
     return selected
 
 
@@ -150,21 +146,21 @@ def kv_data(data: dict, title: str = None):
     """Отображает словарь в виде компактной таблицы Ключ-Значение."""
     if not data:
         return
-    
+
     if title:
         st.markdown(f"**{title}**")
-        
+
     rows = []
     for k, v in data.items():
         rows.append({"Параметр": str(k).replace("_", " ").title(), "Значение": str(v)})
-        
+
     df = pd.DataFrame(rows)
     st.dataframe(
-        df, 
-        use_container_width=True, 
+        df,
+        use_container_width=True,
         hide_index=True,
         column_config={
             "Параметр": st.column_config.TextColumn(width="medium"),
-            "Значение": st.column_config.TextColumn(width="large")
-        }
+            "Значение": st.column_config.TextColumn(width="large"),
+        },
     )
