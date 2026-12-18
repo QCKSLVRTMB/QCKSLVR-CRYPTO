@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 from datetime import datetime
 
 import pandas as pd
@@ -20,9 +21,55 @@ G = S["global"]
 
 
 # ============================================================
-# Загрузка рыночных данных — ВСЁ из CMC
-#   текущая цена  → CMC listing
-#   цена на экстремум → CMC historical listing
+# Парсер «W формация.xlsx»
+#   C1 = валюта (USDT)
+#   D1 = дата экстремума (2022-11-27 00:00:00)
+#   A2:Bn = тикер → W-формация (вверх/рейндж/вниз)
+# ============================================================
+def parse_w_file(xls: pd.ExcelFile) -> dict:
+    sheet = "Лист1" if "Лист1" in xls.sheet_names else xls.sheet_names[0]
+    df = pd.read_excel(xls, sheet_name=sheet, header=None)
+
+    result = {"currency": None, "extreme_date": None, "w_forms": {}}
+    if df.shape[0] == 0:
+        return result
+
+    # C1 (col idx 2, row 0) — валюта
+    if df.shape[1] > 2:
+        val = df.iloc[0, 2]
+        if pd.notna(val):
+            result["currency"] = str(val).strip().upper()
+
+    # D1 (col idx 3, row 0) — дата экстремума
+    if df.shape[1] > 3:
+        val = df.iloc[0, 3]
+        if pd.notna(val):
+            try:
+                if isinstance(val, (pd.Timestamp, datetime)):
+                    dt = val
+                else:
+                    dt = pd.to_datetime(val)
+                result["extreme_date"] = dt.strftime("%d.%m.%Y")
+            except Exception:
+                pass
+
+    # A2:Bn — тикер → W-формация
+    if df.shape[0] > 1 and df.shape[1] >= 2:
+        for i in range(1, df.shape[0]):
+            t_raw = df.iloc[i, 0]
+            w_raw = df.iloc[i, 1]
+            if pd.isna(t_raw) or pd.isna(w_raw):
+                continue
+            ticker = str(t_raw).strip().upper()
+            w = str(w_raw).strip().lower()
+            if w in ("вверх", "рейндж", "вниз"):
+                result["w_forms"][ticker] = w
+
+    return result
+
+
+# ============================================================
+# Загрузка рыночных данных (CMC current + CMC historical)
 # ============================================================
 @st.cache_data(ttl=3600, show_spinner="Загрузка данных CMC...")
 def load_market_data(ext_date: str) -> pd.DataFrame:
@@ -49,7 +96,7 @@ def load_market_data(ext_date: str) -> pd.DataFrame:
 
 
 # ============================================================
-# W-формации — по OHLC CMC (топ-N по капитализации)
+# W-формации по CMC OHLC (fallback, если файл не загружен)
 # ============================================================
 @st.cache_data(ttl=3600, show_spinner="Расчёт W-формаций по CMC OHLC...")
 def load_w_forms(ticker_id_pairs: tuple, days_back: int = 180) -> dict:
@@ -59,18 +106,6 @@ def load_w_forms(ticker_id_pairs: tuple, days_back: int = 180) -> dict:
     except Exception as e:
         st.warning(f"Ошибка расчёта W-формаций: {e}")
         return {t[0]: "рейндж" for t in ticker_id_pairs}
-
-
-df_stocks = load_market_data(G["extreme_date"])
-
-if not df_stocks.empty and "CMC_ID" in df_stocks.columns:
-    _pairs = tuple(zip(df_stocks["SECID"].astype(str), df_stocks["CMC_ID"]))
-    _w_forms = load_w_forms(_pairs, days_back=180)
-else:
-    _w_forms = {}
-
-if G.get("w_formations") != _w_forms:
-    state.set_global("w_formations", _w_forms)
 
 
 def _sync(key: str, gkey: str) -> None:
@@ -94,14 +129,54 @@ def _sync_extreme() -> None:
 with st.sidebar:
     st.header("Настройки")
 
+    # --- Загрузчик «W формация.xlsx» ---
+    w_file = st.file_uploader(
+        "Excel с W-формациями",
+        type=["xlsx", "xls"],
+        key="upl_w",
+        help="Файл «W формация.xlsx»: W-формации (столбец B), "
+             "валюта (C1), дата экстремума (D1).",
+    )
+
+    if w_file is not None:
+        _hash = hashlib.md5(w_file.getvalue()).hexdigest()
+        if st.session_state.get("_w_applied_hash") != _hash:
+            try:
+                parsed = parse_w_file(pd.ExcelFile(w_file))
+
+                if parsed["extreme_date"]:
+                    state.set_global("extreme_date", parsed["extreme_date"])
+                    st.session_state["sb_extreme"] = parsed["extreme_date"]
+
+                if parsed["currency"] and parsed["currency"] in CURRENCIES:
+                    state.set_global("currency", parsed["currency"])
+                    st.session_state["sb_currency"] = parsed["currency"]
+
+                if parsed["w_forms"]:
+                    st.session_state["w_forms_from_file"] = parsed["w_forms"]
+
+                st.session_state["_w_applied_hash"] = _hash
+                st.success(
+                    f"Файл: W={len(parsed['w_forms'])}, "
+                    f"дата={parsed['extreme_date']}, "
+                    f"валюта={parsed['currency']}"
+                )
+            except Exception as e:
+                st.error(f"Ошибка парсинга: {e}")
+
+    st.divider()
+
+    # --- Дата экстремума ---
     st.text_input(
         "Дата экстремума (DD.MM.YYYY)",
         value=G.get("extreme_date", "27.11.2022"),
         key="sb_extreme",
         on_change=_sync_extreme,
-        help="Цены на эту дату берутся с CMC Historical",
+        help="Автозаполняется из файла (D1). "
+             "Цены на эту дату берутся с CMC Historical.",
     )
 
+    # --- Валюта ---
     curr_val = G.get("currency", "USDT")
     if curr_val not in CURRENCIES:
         curr_val = CURRENCIES[0]
@@ -113,6 +188,7 @@ with st.sidebar:
         key="sb_currency",
         on_change=_sync,
         args=("sb_currency", "currency"),
+        help="Автозаполняется из файла (C1).",
     )
 
     st.checkbox(
@@ -122,21 +198,6 @@ with st.sidebar:
         on_change=_sync,
         args=("sb_mobile", "mobile_view"),
     )
-
-    st.divider()
-    st.caption(f"Тикеров загружено: **{len(df_stocks)}**")
-    st.caption(f"W-формаций рассчитано: **{len(_w_forms)}**")
-
-    if _w_forms:
-        with st.expander("Показать W-формации (топ-150)"):
-            st.dataframe(
-                pd.DataFrame(
-                    sorted(_w_forms.items()),
-                    columns=["Тикер", "Формация"],
-                ),
-                use_container_width=True,
-                height=220,
-            )
 
     st.divider()
 
@@ -151,6 +212,44 @@ with st.sidebar:
             file_name="qckslvr-crypto-backup.json",
             mime="application/json",
         )
+
+
+# ============================================================
+# Загрузка данных (после сайдбара — чтобы учесть изменения)
+# ============================================================
+G = state.get_state()["global"]
+
+df_stocks = load_market_data(G["extreme_date"])
+
+if not df_stocks.empty:
+    _tickers = tuple(df_stocks["SECID"].dropna().astype(str).str.upper().unique())
+else:
+    _tickers = ()
+
+# W-формации: файл → приоритет; иначе CMC OHLC
+_w_file_w = st.session_state.get("w_forms_from_file", {})
+if w_file is not None and _w_file_w:
+    _w_forms = dict(_w_file_w)
+    for t in _tickers:
+        _w_forms.setdefault(t, "рейндж")
+    _w_source = "файл"
+else:
+    if not df_stocks.empty and "CMC_ID" in df_stocks.columns:
+        _pairs = tuple(zip(df_stocks["SECID"].astype(str), df_stocks["CMC_ID"]))
+        _w_forms = load_w_forms(_pairs, days_back=180)
+    else:
+        _w_forms = {}
+    _w_source = "CMC"
+
+if G.get("w_formations") != _w_forms:
+    state.set_global("w_formations", _w_forms)
+
+# Индикатор источника
+st.caption(
+    f"Тикеров: **{len(df_stocks)}** · "
+    f"W-формаций: **{len(_w_forms)}** (источник: {_w_source}) · "
+    f"Дата экстремума: **{G['extreme_date']}**"
+)
 
 
 # ============================================================
