@@ -1,5 +1,5 @@
 # core/w_pattern.py
-"""Детекция W-формации по дневным свечам Bybit."""
+"""Детекция W-формации по дневным OHLC (источник: CMC)."""
 
 from __future__ import annotations
 
@@ -8,16 +8,10 @@ import pandas as pd
 
 
 def _zigzag(highs: np.ndarray, lows: np.ndarray, pct: float = 0.05):
-    """
-    Возвращает список свингов [(index, price, 'H'|'L'), ...].
-    Разворот фиксируется при движении >= pct (по умолчанию 5%).
-    """
     if len(highs) < 3:
         return []
-
     swings = []
     last_idx, last_price, last_dir = 0, float(lows[0]), "L"
-
     for i in range(1, len(highs)):
         h, l = float(highs[i]), float(lows[i])
         if last_dir == "L":
@@ -32,30 +26,22 @@ def _zigzag(highs: np.ndarray, lows: np.ndarray, pct: float = 0.05):
                 last_idx, last_price, last_dir = i, l, "L"
             elif h > last_price:
                 last_idx, last_price = i, h
-
     swings.append((last_idx, last_price, last_dir))
     return swings
 
 
 def detect_w_pattern(df: pd.DataFrame, zigzag_pct: float = 0.05) -> str:
     """
-    df: свечи D1 с колонками ['high', 'low', 'close'], отсортированы по времени.
-
-    Возвращает:
-      'вверх'  — W-дно (L → H → L)                → 100 баллов
-      'рейндж' — нейтрально / недостаточно данных →  50 баллов
-      'вниз'   — M-вершина (H → L → H)            →   0 баллов
+    df: свечи с колонками ['high', 'low', 'close'], сортировка по времени.
+    Возвращает: 'вверх' | 'рейндж' | 'вниз'.
     """
     if df is None or len(df) < 10:
         return "рейндж"
-
     highs = df["high"].astype(float).to_numpy()
     lows = df["low"].astype(float).to_numpy()
     swings = _zigzag(highs, lows, zigzag_pct)
-
     if len(swings) < 3:
         return "рейндж"
-
     dirs = [s[2] for s in swings[-3:]]
     if dirs == ["L", "H", "L"]:
         return "вверх"
@@ -64,53 +50,58 @@ def detect_w_pattern(df: pd.DataFrame, zigzag_pct: float = 0.05) -> str:
     return "рейндж"
 
 
-# Соответствие "вверх/рейндж/вниз" → баллы (для ranking)
 W_FORM_SCORES = {"вверх": 100, "рейндж": 50, "вниз": 0}
 
 
-# Маппинг валюты отображения → валюта котировки Bybit
-# (Bybit не торгует USD-пары; USD ≈ USDT для целей парсинга)
-BYBIT_QUOTE_MAP = {
-    "USDT": "USDT",
-    "USD":  "USDT",
-    "USDC": "USDC",
-    "BTC":  "BTC",
-    "ETH":  "ETH",
-    "RUB":  "USDT",   # RUB-пар на Bybit нет → fallback на USDT
-}
-
-
 def build_w_forms(
-    tickers: list[str],
-    base_currency: str = "USDT",
+    df_stocks: pd.DataFrame,
     days_back: int = 180,
-    interval: str = "1d",
+    max_coins: int = 150,
+    max_workers: int = 8,
 ) -> dict[str, str]:
     """
-    Считает W-формацию для каждого тикера по свечам Bybit.
+    Считает W-формацию для каждого тикера по OHLC CMC.
 
-    Параметры:
-      tickers       — список тикеров (например, ['BTC','ETH',...])
-      base_currency — базовая валюта (USDT/USD/BTC/ETH/RUB)
-      days_back     — глубина истории в днях
-      interval      — '1d' (D1) или '1w' (W)
+    df_stocks: DataFrame с колонками ['SECID', 'CMC_ID']
+    days_back: глубина истории
+    max_coins: лимит OHLC-запросов (топ-N по порядку в df_stocks)
+    max_workers: параллельных потоков
 
-    Возвращает: {'BTC': 'вверх', 'ETH': 'рейндж', ...}
+    Тикеры за пределами max_coins получают 'рейндж' (не тратим запросы).
     """
-    from core.candles import fetch_candles
+    from concurrent.futures import ThreadPoolExecutor
+    from core.cmc_historical import fetch_cmc_ohlc
 
-    quote = BYBIT_QUOTE_MAP.get(base_currency.upper(), "USDT")
+    if df_stocks is None or df_stocks.empty:
+        return {}
+
     result: dict[str, str] = {}
 
-    for ticker in tickers:
-        symbol = f"{ticker.upper()}{quote}"
+    # Все тикеры по умолчанию — 'рейндж'
+    all_tickers = df_stocks["SECID"].dropna().astype(str).str.upper().unique().tolist()
+    for t in all_tickers:
+        result[t] = "рейндж"
+
+    if "CMC_ID" not in df_stocks.columns:
+        return result
+
+    df_top = df_stocks.head(max_coins).reset_index(drop=True)
+
+    def _one(row) -> tuple[str, str]:
+        ticker = str(row["SECID"]).upper()
+        cid = row.get("CMC_ID")
         try:
-            df = fetch_candles(symbol, interval, days_back)
-            if df is not None and not df.empty:
-                result[ticker] = detect_w_pattern(df)
-            else:
-                result[ticker] = "рейндж"
+            if cid is None or pd.isna(cid):
+                return ticker, "рейндж"
+            df = fetch_cmc_ohlc(int(cid), days=days_back)
+            if df.empty:
+                return ticker, "рейндж"
+            return ticker, detect_w_pattern(df)
         except Exception:
-            result[ticker] = "рейндж"
+            return ticker, "рейндж"
+
+    with ThreadPoolExecutor(max_workers=max_workers) as ex:
+        for ticker, pattern in ex.map(_one, [r for _, r in df_top.iterrows()]):
+            result[ticker] = pattern
 
     return result
