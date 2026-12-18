@@ -69,37 +69,36 @@ def build_w_forms(
     max_workers: int = 8,
 ) -> dict[str, str]:
     """
-    Считает W-формацию для первых max_coins монет по OHLC CMC.
-    Остальные получают 'рейндж'.
+    Возвращает {ticker: 'вверх'|'рейндж'|'вниз'} ТОЛЬКО для монет,
+    по которым реально получены OHLC. Остальные — отсутствуют в словаре
+    (в UI будут '—', в рейтинге → score_w = 0).
     """
     from core.cmc_historical import fetch_cmc_ohlc
 
     if df_stocks is None or df_stocks.empty:
         return {}
-
-    all_tickers = df_stocks["SECID"].dropna().astype(str).str.upper().unique().tolist()
-    result: dict[str, str] = {t: "рейндж" for t in all_tickers}
-
     if "CMC_ID" not in df_stocks.columns:
-        return result
+        return {}
 
     df_top = df_stocks.head(max_coins).reset_index(drop=True)
+    result: dict[str, str] = {}
 
-    def _one(row) -> tuple[str, str]:
+    def _one(row):
         ticker = str(row["SECID"]).upper()
         cid = row.get("CMC_ID")
         try:
             if cid is None or pd.isna(cid):
-                return ticker, "рейндж"
+                return ticker, None
             df = fetch_cmc_ohlc(int(cid), days=days_back)
             if df.empty:
-                return ticker, "рейндж"
+                return ticker, None
             return ticker, detect_w_pattern(df)
         except Exception:
-            return ticker, "рейндж"
+            return ticker, None
 
     with ThreadPoolExecutor(max_workers=max_workers) as ex:
         for ticker, pattern in ex.map(_one, [r for _, r in df_top.iterrows()]):
-            result[ticker] = pattern
+            if pattern is not None:
+                result[ticker] = pattern
 
     return result
