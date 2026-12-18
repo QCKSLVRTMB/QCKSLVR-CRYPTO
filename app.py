@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from datetime import datetime
 
 import pandas as pd
@@ -23,7 +24,7 @@ _CURRENCY_SET = set(str(x).upper() for x in CURRENCIES) | {"USDT", "USD", "BTC",
 
 
 # ============================================================
-# Форматирование цен / процентов
+# Форматирование цен / процентов / дат
 # ============================================================
 def fmt_price_ru(value, currency: str = "USD") -> str:
     try:
@@ -91,12 +92,29 @@ def fmt_strength_emoji(value) -> str:
     return f"⚪ {s}"
 
 
+def fmt_date_ru(value) -> str:
+    """dateAdded (ISO '2020-11-11T00:00:00.000Z') → '11.11.2020'."""
+    if value is None:
+        return "—"
+    s = str(value).strip()
+    if not s or s.lower() in ("nan", "none", "nat"):
+        return "—"
+    try:
+        return pd.to_datetime(s, utc=True).strftime("%d.%m.%Y")
+    except Exception:
+        return "—"
+
+
 def make_ticker_url(slug, symbol) -> str:
     sym = str(symbol).upper().strip()
     sl = str(slug).strip() if slug and str(slug) != "nan" else sym.lower()
     if not sl:
         sl = sym.lower()
     return f"https://coinmarketcap.com/currencies/{sl}/?tick={sym}"
+
+
+def _re_match_date(s: str) -> bool:
+    return bool(re.search(r"\d{2,4}[-./]\d{1,2}[-./]\d{1,4}", s))
 
 
 # ============================================================
@@ -138,12 +156,11 @@ def parse_w_file(xls: pd.ExcelFile) -> dict:
         dt = None
         if isinstance(cell, (pd.Timestamp, datetime)):
             dt = cell
-        else:
-            if re_match_date(s):
-                try:
-                    dt = pd.to_datetime(s)
-                except Exception:
-                    dt = None
+        elif _re_match_date(s):
+            try:
+                dt = pd.to_datetime(s)
+            except Exception:
+                dt = None
         if dt is not None and not pd.isna(dt):
             dates.append(dt)
 
@@ -186,11 +203,6 @@ def parse_w_file(xls: pd.ExcelFile) -> dict:
                 result["old_ticker_map"][ticker] = str(o_raw).strip().upper()
 
     return result
-
-
-def re_match_date(s: str) -> bool:
-    import re
-    return bool(re.search(r"\d{2,4}[-./]\d{1,2}[-./]\d{1,4}", s))
 
 
 # ============================================================
@@ -424,7 +436,10 @@ with tab_market:
                  if "RANK" in df_m.columns else 0,
             "Тикер": df_m["TICKER_URL"],
             "Название": df_m["SHORTNAME"].fillna(""),
-            "Категории CMC": df_m["CATEGORIES"].fillna("—") if "CATEGORIES" in df_m.columns else "—",
+            "Категории CMC": df_m["CATEGORIES"].fillna("—")
+                             if "CATEGORIES" in df_m.columns else "—",
+            "Дата размещения": df_m["DATE_ADDED"].map(fmt_date_ru)
+                               if "DATE_ADDED" in df_m.columns else "—",
             "Рыночная цена": df_m["PRICE"].map(lambda v: fmt_price_ru(v, currency)),
             "Цена на экстремуме": df_m["EXT_PRICE"].map(lambda v: fmt_price_ru(v, currency)),
             "Объём 24ч": df_m["VALTODAY"].map(lambda v: fmt_price_ru(v, currency))
@@ -459,6 +474,15 @@ with tab_rating:
                 return _w_forms.get(t, "—")
 
             df_ranked["w_form"] = df_ranked["SECID"].map(_w_label)
+
+            # Подготовка даты размещения (dateAdded) для фильтрации
+            if "DATE_ADDED" in df_ranked.columns:
+                _dates = pd.to_datetime(df_ranked["DATE_ADDED"], errors="coerce", utc=True)
+                _dates = _dates.dt.tz_localize(None).dt.normalize()
+            else:
+                df_ranked["DATE_ADDED"] = ""
+                _dates = pd.Series([pd.NaT] * len(df_ranked), index=df_ranked.index)
+            df_ranked["_date_added_dt"] = _dates
 
             # ---------- ФИЛЬТРЫ ----------
             with st.container(border=True):
@@ -525,6 +549,30 @@ with tab_rating:
                         key="flt_strength",
                     )
 
+                f_col7, f_col8, f_col9 = st.columns([1, 1, 1.6])
+                with f_col7:
+                    date_from = st.date_input(
+                        "Дата размещения (от)",
+                        value=None,
+                        format="DD.MM.YYYY",
+                        key="flt_date_from",
+                        help="Пусто — без ограничения. dateAdded на CMC.",
+                    )
+                with f_col8:
+                    date_to = st.date_input(
+                        "Дата размещения (до)",
+                        value=None,
+                        format="DD.MM.YYYY",
+                        key="flt_date_to",
+                        help="Пусто — без ограничения. dateAdded на CMC.",
+                    )
+                with f_col9:
+                    st.caption(
+                        "Дата добавления монеты в базу CoinMarketCap (dateAdded). "
+                        "Косвенно отражает начало торгов."
+                    )
+
+            # ---------- ПРИМЕНЕНИЕ ФИЛЬТРОВ ----------
             df_f = df_ranked.copy()
 
             if search_q.strip():
@@ -558,6 +606,13 @@ with tab_rating:
                 ext_s = pd.to_numeric(df_f["EXT_PRICE"], errors="coerce").fillna(0.0)
                 df_f = df_f[(ext_s > 0) & (df_f["strength"] < 0)]
 
+            # Фильтр по дате размещения (dateAdded)
+            if date_from is not None:
+                df_f = df_f[df_f["_date_added_dt"] >= pd.Timestamp(date_from).normalize()]
+            if date_to is not None:
+                df_f = df_f[df_f["_date_added_dt"] <= pd.Timestamp(date_to).normalize()]
+
+            # Сортировка
             sort_cols = ["total_score"]
             sort_asc = [False]
             if "_rank_num" in df_f.columns:
@@ -581,6 +636,7 @@ with tab_rating:
                     "Название": df_f["SHORTNAME"].fillna(""),
                     "Категории CMC": df_f["CATEGORIES"].fillna("—")
                                      if "CATEGORIES" in df_f.columns else "—",
+                    "Дата размещения": df_f["DATE_ADDED"].map(fmt_date_ru),
                     "Рыночная цена": df_f["PRICE"].map(lambda v: fmt_price_ru(v, currency)),
                     "Цена на экстремуме": df_f["EXT_PRICE"].map(lambda v: fmt_price_ru(v, currency)),
                     "Сила актива, %": df_f["strength"].map(fmt_strength_emoji),
@@ -633,6 +689,8 @@ with tab_calc:
             "Название": df_ref["SHORTNAME"].fillna(""),
             "Категории CMC": df_ref["CATEGORIES"].fillna("—")
                              if "CATEGORIES" in df_ref.columns else "—",
+            "Дата размещения": df_ref["DATE_ADDED"].map(fmt_date_ru)
+                               if "DATE_ADDED" in df_ref.columns else "—",
             "Рыночная цена": df_ref["PRICE"].map(lambda v: fmt_price_ru(v, currency)),
             "Цена на экстремуме": df_ref["EXT_PRICE"].map(lambda v: fmt_price_ru(v, currency)),
             "W формация": df_ref["w_form"],
