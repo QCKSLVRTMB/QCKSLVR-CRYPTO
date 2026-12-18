@@ -1,7 +1,7 @@
 # core/cmc_historical.py
 """
 CoinMarketCap:
-  - текущие цены/логотипы/слаги/категории → data-api /v3/cryptocurrency/listing
+  - текущие цены/логотипы/слаги/категории/dateAdded → data-api /v3/cryptocurrency/listing
   - исторический снимок:
       1) web-api.coinmarketcap.com/v1/cryptocurrency/listings/historical
       2) data-api /v3/cryptocurrency/listings/historical (USD)
@@ -68,17 +68,14 @@ def _parse_price_text(txt: str) -> float | None:
     s = str(txt).strip()
     s = s.replace("\u00a0", " ").replace("\u202f", " ")
 
-    # оставляем цифры, точку, запятую, минус
     s = re.sub(r"[^0-9.,\-]", "", s)
     if not s or s in ("-", ".", ","):
         return None
 
     if "." in s and "," in s:
         if s.rfind(",") > s.rfind("."):
-            # 16.444,63 -> comma decimal
             s = s.replace(".", "").replace(",", ".")
         else:
-            # 16,444.63 -> dot decimal
             s = s.replace(",", "")
     elif "," in s:
         parts = s.split(",")
@@ -86,12 +83,10 @@ def _parse_price_text(txt: str) -> float | None:
             s = s.replace(",", "")
         elif len(parts) == 2:
             left, right = parts
-            # "1,234" / "16,444" — тысячи; "0,8449" — десятичная
             if len(right) == 3 and left not in ("0",) and len(left) <= 3 and len(s) > 4:
                 s = s.replace(",", "")
             else:
                 s = s.replace(",", ".")
-    # только точка — уже десятичная
 
     s = s.strip(".,-")
     try:
@@ -107,9 +102,9 @@ def _extract_categories(c: dict) -> str:
     raw = c.get("tagNames") or c.get("tags") or c.get("category")
     if not raw:
         return ""
-    names: list[str] = []
     if isinstance(raw, str):
         return raw.strip()
+    names: list[str] = []
     if isinstance(raw, list):
         for t in raw[:6]:
             if isinstance(t, dict):
@@ -177,6 +172,7 @@ def _parse_listing(payload: dict, convert: str) -> list[dict]:
                 "SLUG": slug,
                 "CATEGORIES": _extract_categories(c),
                 "MARKET_CAP": float(market_cap) if market_cap is not None else 0.0,
+                "DATE_ADDED": c.get("dateAdded") or "",
             })
         except (TypeError, ValueError):
             continue
@@ -216,8 +212,10 @@ def fetch_cmc_current_snapshot(convert: str = "USD", max_coins: int = 5000) -> p
             break
         start += limit
 
-    cols = ["SECID", "SHORTNAME", "PRICE", "VALTODAY", "CHANGE_24H",
-            "CMC_ID", "RANK", "LOGO", "SLUG", "CATEGORIES", "MARKET_CAP"]
+    cols = [
+        "SECID", "SHORTNAME", "PRICE", "VALTODAY", "CHANGE_24H",
+        "CMC_ID", "RANK", "LOGO", "SLUG", "CATEGORIES", "MARKET_CAP", "DATE_ADDED",
+    ]
     if not all_rows:
         return pd.DataFrame(columns=cols)
 
@@ -256,7 +254,9 @@ def _parse_v1_historical(payload: dict, convert: str = "USD") -> list[dict]:
             rank_int = None
 
         cid = c.get("id")
-        logo = c.get("logo") or (f"https://s2.coinmarketcap.com/static/img/coins/64x64/{cid}.png" if cid else "")
+        logo = c.get("logo") or (
+            f"https://s2.coinmarketcap.com/static/img/coins/64x64/{cid}.png" if cid else ""
+        )
         slug = c.get("slug") or symbol.lower()
 
         try:
@@ -406,7 +406,6 @@ def _parse_html_table(html: str) -> list[dict]:
         if not sym_txt or price_val is None or price_val <= 0:
             continue
 
-        # логотип и slug из имени/ссылки, если есть
         logo = ""
         slug = sym_txt.lower()
         if td_name:
