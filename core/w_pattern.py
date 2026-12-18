@@ -1,17 +1,22 @@
 # core/w_pattern.py
-"""Детекция W-формации по дневным OHLC (источник: CMC)."""
+"""Детекция W-формации по дневным OHLC (источник: CMC OHLC)."""
 
 from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pandas as pd
 
 
 def _zigzag(highs: np.ndarray, lows: np.ndarray, pct: float = 0.05):
+    """Свинги с разворотом >= pct (по умолчанию 5%)."""
     if len(highs) < 3:
         return []
+
     swings = []
     last_idx, last_price, last_dir = 0, float(lows[0]), "L"
+
     for i in range(1, len(highs)):
         h, l = float(highs[i]), float(lows[i])
         if last_dir == "L":
@@ -26,22 +31,26 @@ def _zigzag(highs: np.ndarray, lows: np.ndarray, pct: float = 0.05):
                 last_idx, last_price, last_dir = i, l, "L"
             elif h > last_price:
                 last_idx, last_price = i, h
+
     swings.append((last_idx, last_price, last_dir))
     return swings
 
 
 def detect_w_pattern(df: pd.DataFrame, zigzag_pct: float = 0.05) -> str:
     """
-    df: свечи с колонками ['high', 'low', 'close'], сортировка по времени.
     Возвращает: 'вверх' | 'рейндж' | 'вниз'.
+    W-дно (L→H→L) → 'вверх'; M-вершина (H→L→H) → 'вниз'; иначе 'рейндж'.
     """
     if df is None or len(df) < 10:
         return "рейндж"
+
     highs = df["high"].astype(float).to_numpy()
     lows = df["low"].astype(float).to_numpy()
     swings = _zigzag(highs, lows, zigzag_pct)
+
     if len(swings) < 3:
         return "рейндж"
+
     dirs = [s[2] for s in swings[-3:]]
     if dirs == ["L", "H", "L"]:
         return "вверх"
@@ -60,27 +69,16 @@ def build_w_forms(
     max_workers: int = 8,
 ) -> dict[str, str]:
     """
-    Считает W-формацию для каждого тикера по OHLC CMC.
-
-    df_stocks: DataFrame с колонками ['SECID', 'CMC_ID']
-    days_back: глубина истории
-    max_coins: лимит OHLC-запросов (топ-N по порядку в df_stocks)
-    max_workers: параллельных потоков
-
-    Тикеры за пределами max_coins получают 'рейндж' (не тратим запросы).
+    Считает W-формацию для первых max_coins монет по OHLC CMC.
+    Остальные получают 'рейндж'.
     """
-    from concurrent.futures import ThreadPoolExecutor
     from core.cmc_historical import fetch_cmc_ohlc
 
     if df_stocks is None or df_stocks.empty:
         return {}
 
-    result: dict[str, str] = {}
-
-    # Все тикеры по умолчанию — 'рейндж'
     all_tickers = df_stocks["SECID"].dropna().astype(str).str.upper().unique().tolist()
-    for t in all_tickers:
-        result[t] = "рейндж"
+    result: dict[str, str] = {t: "рейндж" for t in all_tickers}
 
     if "CMC_ID" not in df_stocks.columns:
         return result
