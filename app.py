@@ -21,7 +21,7 @@ G = S["global"]
 
 
 # ============================================================
-# Форматирование цены в русском стиле
+# Русское форматирование цен и процентов
 #   $16 444,63 | $0,8449 | $0,00000927
 # ============================================================
 def fmt_price_ru(value) -> str:
@@ -37,7 +37,7 @@ def fmt_price_ru(value) -> str:
     elif v >= 0.01:
         s = f"{v:.4f}"           # 0.8449
     else:
-        s = f"{v:.8f}".rstrip("0").rstrip(".")  # 0.00000927
+        s = f"{v:.10f}".rstrip("0").rstrip(".")  # 0.00000927
 
     s = s.replace(",", " ").replace(".", ",")
     return f"${s}"
@@ -56,7 +56,6 @@ def fmt_pct_ru(value) -> str:
 
 # ============================================================
 # Парсер «W формация.xlsx»
-#   C1 = валюта, D1 = дата экстремума, A2:Bn = тикер → W
 # ============================================================
 def parse_w_file(xls: pd.ExcelFile) -> dict:
     sheet = "Лист1" if "Лист1" in xls.sheet_names else xls.sheet_names[0]
@@ -66,11 +65,9 @@ def parse_w_file(xls: pd.ExcelFile) -> dict:
     if df.shape[0] == 0:
         return result
 
-    # C1 — валюта
     if df.shape[1] > 2 and pd.notna(df.iloc[0, 2]):
         result["currency"] = str(df.iloc[0, 2]).strip().upper()
 
-    # D1 — дата экстремума
     if df.shape[1] > 3 and pd.notna(df.iloc[0, 3]):
         try:
             val = df.iloc[0, 3]
@@ -79,7 +76,6 @@ def parse_w_file(xls: pd.ExcelFile) -> dict:
         except Exception:
             pass
 
-    # A2:Bn — тикер → W
     if df.shape[0] > 1 and df.shape[1] >= 2:
         for i in range(1, df.shape[0]):
             t_raw, w_raw = df.iloc[i, 0], df.iloc[i, 1]
@@ -94,8 +90,6 @@ def parse_w_file(xls: pd.ExcelFile) -> dict:
 
 # ============================================================
 # Загрузка рыночных данных
-#   текущие — CMC data-api
-#   на экстремум — HTML coinmarketcap.com/ru/historical/YYYYMMDD/
 # ============================================================
 @st.cache_data(ttl=3600, show_spinner="Загрузка данных CMC...")
 def load_market_data(ext_date: str) -> pd.DataFrame:
@@ -180,7 +174,6 @@ with st.sidebar:
                     st.session_state["w_forms_from_file"] = parsed["w_forms"]
 
                 st.session_state["_w_applied_hash"] = _hash
-                # сбрасываем ключи виджетов, чтобы подтянулись новые значения
                 st.session_state.pop("sb_extreme", None)
                 st.session_state.pop("sb_currency", None)
                 st.cache_data.clear()
@@ -252,7 +245,6 @@ _tickers = (
 
 _w_file = st.session_state.get("w_forms_from_file", {})
 if w_file is not None and _w_file:
-    # W из файла + недостающие получают нейтральный «рейндж»
     _w_forms = dict(_w_file)
     for t in _tickers:
         _w_forms.setdefault(t, "рейндж")
@@ -285,7 +277,7 @@ with tab_market:
     if not df_stocks.empty:
         cols = [c for c in ["RANK", "SECID", "SHORTNAME", "PRICE", "EXT_PRICE",
                             "VALTODAY", "CHANGE_24H"] if c in df_stocks.columns]
-        st.dataframe(df_stocks[cols].head(100), width="stretch")
+        st.dataframe(df_stocks[cols].head(100), width="stretch", hide_index=True)
     else:
         st.warning("Не удалось загрузить данные CMC.")
 
@@ -307,7 +299,6 @@ with tab_rating:
         if df_ranked.empty:
             st.warning("Рейтинг пуст: RANK отсутствует в данных CMC.")
         else:
-            # Сортировка: сумма баллов ↓, ранг ↑
             sort_cols = ["total_score"]
             sort_asc = [False]
             if "_rank_num" in df_ranked.columns:
@@ -315,7 +306,6 @@ with tab_rating:
                 sort_asc.append(True)
             df_ranked = df_ranked.sort_values(by=sort_cols, ascending=sort_asc)
 
-            # W-формация (для отсутствующих в файле — «—»)
             def _w_label(ticker: str) -> str:
                 t = str(ticker).upper()
                 if _w_source == "файл" and w_file is not None:
@@ -338,12 +328,10 @@ with tab_rating:
             df_show = df_ranked[list(avail.keys())].copy()
             df_show.columns = list(avail.values())
 
-            # Форматируем цены в русский формат
             for col in ("Рыночная цена", "Цена на экстремуме"):
                 if col in df_show.columns:
                     df_show[col] = df_show[col].map(fmt_price_ru)
 
-            # Оставляем числовое значение силы для раскраски, но показываем строку с %
             if "Сила актива, %" in df_show.columns:
                 _strength_numeric = df_show["Сила актива, %"].astype(float)
                 df_show["Сила актива, %"] = df_show["Сила актива, %"].map(fmt_pct_ru)
@@ -370,7 +358,7 @@ with tab_rating:
             except Exception:
                 styled = df_show
 
-            st.dataframe(styled, width="stretch", height=700)
+            st.dataframe(styled, width="stretch", height=700, hide_index=True)
 
             st.caption(
                 "Баллы: Ранг (rank 1 = 100, rank 2 = 99, …) + "
