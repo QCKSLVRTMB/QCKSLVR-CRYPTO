@@ -26,6 +26,9 @@ G = S["global"]
 _CURRENCY_SET = set(str(x).upper() for x in CURRENCIES) | {"USDT", "USD", "BTC", "ETH", "RUB"}
 
 
+# ============================================================
+# Форматирование
+# ============================================================
 def fmt_price_ru(value, currency: str = "USD") -> str:
     try:
         v = float(value)
@@ -106,6 +109,9 @@ def _re_match_date(s: str) -> bool:
     return bool(re.search(r"\d{2,4}[-./]\d{1,2}[-./]\d{1,4}", s))
 
 
+# ============================================================
+# Парсер «W формация.xlsx»
+# ============================================================
 def parse_w_file(xls: pd.ExcelFile) -> dict:
     sheet = "Лист1" if "Лист1" in xls.sheet_names else xls.sheet_names[0]
     df = pd.read_excel(xls, sheet_name=sheet, header=None)
@@ -177,6 +183,9 @@ def parse_w_file(xls: pd.ExcelFile) -> dict:
     return result
 
 
+# ============================================================
+# Загрузка данных
+# ============================================================
 @st.cache_data(ttl=3600, show_spinner="Загрузка данных CMC (текущие + исторические)...")
 def load_market_data(ext_date: str, currency: str, old_map_items: tuple) -> pd.DataFrame:
     old_map = dict(old_map_items)
@@ -189,8 +198,23 @@ def load_market_data(ext_date: str, currency: str, old_map_items: tuple) -> pd.D
     except ValueError:
         ext_date_iso = ext_date
 
+    # Собираем текущие BTC/ETH для валидации исторических источников
+    current_prices: dict[str, float] = {}
+    for ref in ("BTC", "ETH"):
+        try:
+            m = df_current["SECID"].astype(str).str.upper() == ref
+            if m.any():
+                current_prices[ref] = float(df_current.loc[m, "PRICE"].iloc[0])
+        except (ValueError, IndexError):
+            pass
+
     try:
-        ext_map = fetch_cmc_historical_map(ext_date_iso, convert=currency, max_coins=1000) or {}
+        ext_map = fetch_cmc_historical_map(
+            ext_date_iso,
+            convert=currency,
+            max_coins=1000,
+            current_prices=current_prices,
+        ) or {}
     except Exception as e:
         st.warning(f"CMC historical ({ext_date_iso}): {e}")
         ext_map = {}
@@ -233,6 +257,9 @@ def _sync_extreme() -> None:
         st.error("Формат даты: DD.MM.YYYY")
 
 
+# ============================================================
+# Сайдбар
+# ============================================================
 with st.sidebar:
     st.header("Настройки")
 
@@ -240,6 +267,7 @@ with st.sidebar:
         "Excel с W-формациями",
         type=["xlsx", "xls"],
         key="upl_w",
+        help="Колонки: Старый тикер, Тикер, W-формация, валюта, дата экстремума.",
     )
 
     if w_file is not None:
@@ -310,6 +338,9 @@ with st.sidebar:
         )
 
 
+# ============================================================
+# Данные
+# ============================================================
 G = state.get_state()["global"]
 currency = (G.get("currency") or "USD").upper()
 old_ticker_map = st.session_state.get("old_ticker_map", {})
@@ -343,7 +374,10 @@ st.caption(
 # Панель отладки CMC
 _dbg_lines = get_cmc_debug_log()
 if _dbg_lines:
-    with st.expander(f"🔍 Отладка CMC ({len(_dbg_lines)} строк)", expanded=not df_stocks.empty and df_stocks.get("EXT_PRICE", pd.Series(dtype=float)).fillna(0).le(0).all()):
+    _no_ext = df_stocks.empty or df_stocks.get(
+        "EXT_PRICE", pd.Series(dtype=float)
+    ).fillna(0).le(0).all()
+    with st.expander(f"🔍 Отладка CMC ({len(_dbg_lines)} строк)", expanded=_no_ext):
         st.code("\n".join(_dbg_lines[-80:]), language="text")
 
 _COL_CONFIG = {
@@ -353,10 +387,16 @@ _COL_CONFIG = {
     "№": st.column_config.NumberColumn("№", format="%d"),
 }
 
+
+# ============================================================
+# Вкладки
+# ============================================================
 tab_market, tab_rating, tab_calc = st.tabs(
     ["Обзор рынка", "Рейтинг силы", "Калькулятор сделок"]
 )
 
+
+# ---------- ОБЗОР РЫНКА ----------
 with tab_market:
     st.subheader("Обзор рынка")
     if df_stocks.empty:
@@ -389,6 +429,8 @@ with tab_market:
         })
         st.dataframe(disp, column_config=_COL_CONFIG, width="stretch", height=650, hide_index=True)
 
+
+# ---------- РЕЙТИНГ ----------
 with tab_rating:
     st.subheader("Рейтинг силы активов (топ-1000 CMC)")
 
@@ -414,6 +456,7 @@ with tab_rating:
                 _dates = pd.Series([pd.NaT] * len(df_ranked), index=df_ranked.index)
             df_ranked["_date_added_dt"] = _dates
 
+            # ---------- ФИЛЬТРЫ ----------
             with st.container(border=True):
                 st.markdown("**Фильтры**")
 
@@ -439,11 +482,13 @@ with tab_rating:
                     price_min = st.number_input(
                         f"Цена от ({currency})", min_value=0.0, value=0.0,
                         step=0.01, format="%.8f", key="flt_price_min",
+                        help="0 — без нижней границы",
                     )
                 with f_col5:
                     price_max = st.number_input(
                         f"Цена до ({currency})", min_value=0.0, value=0.0,
                         step=0.01, format="%.8f", key="flt_price_max",
+                        help="0 — без верхней границы",
                     )
                 with f_col6:
                     strength_mode = st.selectbox(
@@ -458,15 +503,18 @@ with tab_rating:
                     date_from = st.date_input(
                         "Дата размещения (от)", value=None,
                         format="DD.MM.YYYY", key="flt_date_from",
+                        help="Пусто — без ограничения. dateAdded на CMC.",
                     )
                 with f_col8:
                     date_to = st.date_input(
                         "Дата размещения (до)", value=None,
                         format="DD.MM.YYYY", key="flt_date_to",
+                        help="Пусто — без ограничения. dateAdded на CMC.",
                     )
                 with f_col9:
                     st.caption("Дата добавления монеты в базу CMC (dateAdded).")
 
+            # ---------- ПРИМЕНЕНИЕ ФИЛЬТРОВ ----------
             df_f = df_ranked.copy()
 
             if search_q.strip():
@@ -541,6 +589,14 @@ with tab_rating:
                 st.dataframe(disp, column_config=_COL_CONFIG, width="stretch",
                              height=700, hide_index=True)
 
+                st.caption(
+                    "Баллы: Ранг (rank 1 = 100, rank 2 = 99, …) + "
+                    "W (вверх=100, рейндж=50, вниз=0, нет данных=0) + "
+                    "Сила (>0 = 100, <0 = 0, нет данных=0). Максимум 300."
+                )
+
+
+# ---------- КАЛЬКУЛЯТОР ----------
 with tab_calc:
     st.subheader("Калькулятор сделок")
     st.info("Модуль будет добавлен в следующей версии.")
