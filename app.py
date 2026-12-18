@@ -19,12 +19,13 @@ inject_css()
 S = state.get_state()
 G = S["global"]
 
+_CURRENCY_SET = set(str(x).upper() for x in CURRENCIES) | {"USDT", "USD", "BTC", "ETH", "RUB"}
+
 
 # ============================================================
-# Русское форматирование цен и процентов
-#   $16 444,63 | $0,8449 | $0,00000927
+# Форматирование цен / процентов
 # ============================================================
-def fmt_price_ru(value) -> str:
+def fmt_price_ru(value, currency: str = "USD") -> str:
     try:
         v = float(value)
     except (TypeError, ValueError):
@@ -32,15 +33,38 @@ def fmt_price_ru(value) -> str:
     if v <= 0:
         return "—"
 
-    if v >= 1:
-        s = f"{v:,.2f}"          # 16,444.63
-    elif v >= 0.01:
-        s = f"{v:.4f}"           # 0.8449
+    curr = (currency or "USD").upper()
+    if curr in ("BTC", "ETH"):
+        if v >= 1:
+            decimals = 4
+        elif v >= 0.001:
+            decimals = 6
+        else:
+            decimals = 10
     else:
-        s = f"{v:.10f}".rstrip("0").rstrip(".")  # 0.00000927
+        if v >= 1:
+            decimals = 2
+        elif v >= 0.01:
+            decimals = 4
+        else:
+            decimals = 10
+
+    if decimals >= 10:
+        s = f"{v:.10f}".rstrip("0").rstrip(".")
+    else:
+        s = f"{v:,.{decimals}f}"
 
     s = s.replace(",", " ").replace(".", ",")
-    return f"${s}"
+
+    if curr in ("USD", "USDT"):
+        return f"${s}"
+    if curr == "BTC":
+        return f"₿{s}"
+    if curr == "ETH":
+        return f"Ξ{s}"
+    if curr == "RUB":
+        return f"{s} ₽"
+    return f"{s} {curr}"
 
 
 def fmt_pct_ru(value) -> str:
@@ -54,46 +78,128 @@ def fmt_pct_ru(value) -> str:
     return f"{s}%"
 
 
+def fmt_strength_emoji(value) -> str:
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return "—"
+    s = fmt_pct_ru(v)
+    if v > 0:
+        return f"🟢 {s}"
+    if v < 0:
+        return f"🔴 {s}"
+    return f"⚪ {s}"
+
+
+def make_ticker_url(slug, symbol) -> str:
+    sym = str(symbol).upper().strip()
+    sl = str(slug).strip() if slug and str(slug) != "nan" else sym.lower()
+    if not sl:
+        sl = sym.lower()
+    return f"https://coinmarketcap.com/currencies/{sl}/?tick={sym}"
+
+
 # ============================================================
-# Парсер «W формация.xlsx»
+# Парсер «W формация.xlsx» (новый + старый формат)
 # ============================================================
 def parse_w_file(xls: pd.ExcelFile) -> dict:
     sheet = "Лист1" if "Лист1" in xls.sheet_names else xls.sheet_names[0]
     df = pd.read_excel(xls, sheet_name=sheet, header=None)
 
-    result: dict = {"currency": None, "extreme_date": None, "w_forms": {}}
+    result = {
+        "currency": None,
+        "extreme_date": None,
+        "w_forms": {},
+        "old_ticker_map": {},
+    }
     if df.shape[0] == 0:
         return result
 
-    if df.shape[1] > 2 and pd.notna(df.iloc[0, 2]):
-        result["currency"] = str(df.iloc[0, 2]).strip().upper()
+    header = df.iloc[0].tolist()
+    ticker_col = None
+    old_col = None
+    currency_val = None
+    dates: list[datetime] = []
 
-    if df.shape[1] > 3 and pd.notna(df.iloc[0, 3]):
+    for idx, cell in enumerate(header):
+        if pd.isna(cell):
+            continue
+        s = str(cell).strip()
+        sl = s.lower()
+
+        if "старый" in sl or "old" in sl:
+            old_col = idx
+        elif ("тикер" in sl or "ticker" in sl or "symbol" in sl) and ticker_col is None:
+            ticker_col = idx
+
+        if s.upper() in _CURRENCY_SET:
+            currency_val = s.upper()
+
+        dt = None
+        if isinstance(cell, (pd.Timestamp, datetime)):
+            dt = cell
+        else:
+            if re_match_date(s):
+                try:
+                    dt = pd.to_datetime(s)
+                except Exception:
+                    dt = None
+        if dt is not None and not pd.isna(dt):
+            dates.append(dt)
+
+    if ticker_col is None:
+        ticker_col = 1 if old_col == 0 else 0
+
+    dir_col = ticker_col + 1
+    if dir_col >= df.shape[1]:
+        dir_col = ticker_col - 1 if ticker_col > 0 else 1
+
+    if currency_val:
+        result["currency"] = currency_val
+
+    if dates:
         try:
-            val = df.iloc[0, 3]
-            dt = val if isinstance(val, (pd.Timestamp, datetime)) else pd.to_datetime(val)
-            result["extreme_date"] = dt.strftime("%d.%m.%Y")
+            ext_dt = min(dates)  # историческая дата экстремума раньше даты отчёта
+            result["extreme_date"] = ext_dt.strftime("%d.%m.%Y")
         except Exception:
             pass
 
-    if df.shape[0] > 1 and df.shape[1] >= 2:
-        for i in range(1, df.shape[0]):
-            t_raw, w_raw = df.iloc[i, 0], df.iloc[i, 1]
-            if pd.isna(t_raw) or pd.isna(w_raw):
-                continue
-            w = str(w_raw).strip().lower()
-            if w in ("вверх", "рейндж", "вниз"):
-                result["w_forms"][str(t_raw).strip().upper()] = w
+    for i in range(1, df.shape[0]):
+        row = df.iloc[i]
+        if ticker_col >= len(row) or dir_col >= len(row):
+            continue
+        t_raw = row.iloc[ticker_col]
+        w_raw = row.iloc[dir_col]
+        if pd.isna(t_raw) or pd.isna(w_raw):
+            continue
+
+        ticker = str(t_raw).strip().upper()
+        w = str(w_raw).strip().lower()
+        if w not in ("вверх", "рейндж", "вниз"):
+            continue
+
+        result["w_forms"][ticker] = w
+
+        if old_col is not None and old_col < len(row):
+            o_raw = row.iloc[old_col]
+            if not pd.isna(o_raw) and str(o_raw).strip():
+                result["old_ticker_map"][ticker] = str(o_raw).strip().upper()
 
     return result
+
+
+def re_match_date(s: str) -> bool:
+    import re
+    return bool(re.search(r"\d{2,4}[-./]\d{1,2}[-./]\d{1,4}", s))
 
 
 # ============================================================
 # Загрузка рыночных данных
 # ============================================================
 @st.cache_data(ttl=3600, show_spinner="Загрузка данных CMC...")
-def load_market_data(ext_date: str) -> pd.DataFrame:
-    df_current = fetch_cmc_current_snapshot(convert="USD")
+def load_market_data(ext_date: str, currency: str, old_map_items: tuple) -> pd.DataFrame:
+    old_map = dict(old_map_items)
+    df_current = fetch_cmc_current_snapshot(convert=currency)
     if df_current.empty:
         return df_current
 
@@ -103,19 +209,30 @@ def load_market_data(ext_date: str) -> pd.DataFrame:
         ext_date_iso = ext_date
 
     try:
-        ext_map = fetch_cmc_historical_map(ext_date_iso, convert="USD") or {}
+        ext_map = fetch_cmc_historical_map(ext_date_iso, convert=currency) or {}
     except Exception as e:
         st.warning(f"CMC historical ({ext_date_iso}): {e}")
         ext_map = {}
 
     df_current = df_current.copy()
-    df_current["EXT_PRICE"] = df_current["SECID"].map(
-        lambda t: float(ext_map.get(str(t).upper(), 0.0))
-    )
+
+    def _ext_price(ticker: str) -> float:
+        t = str(ticker).upper()
+        val = ext_map.get(t)
+        if not val:
+            old_t = old_map.get(t)
+            if old_t:
+                val = ext_map.get(old_t.upper())
+        try:
+            return float(val or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    df_current["EXT_PRICE"] = df_current["SECID"].map(_ext_price)
 
     if not ext_map:
         st.warning(
-            f"Исторические цены на {ext_date_iso} не получены "
+            f"Исторические цены на {ext_date_iso} ({currency}) не получены "
             "(проверь доступность coinmarketcap.com/ru/historical/... в логах)."
         )
 
@@ -157,7 +274,7 @@ with st.sidebar:
         "Excel с W-формациями",
         type=["xlsx", "xls"],
         key="upl_w",
-        help="Файл «W формация.xlsx»: W-формации (B), валюта (C1), дата экстремума (D1).",
+        help="W формация.xlsx: Старый тикер (A), Тикер (B), W (C), валюта, дата экстремума.",
     )
 
     if w_file is not None:
@@ -172,14 +289,15 @@ with st.sidebar:
                     state.set_global("currency", parsed["currency"])
                 if parsed["w_forms"]:
                     st.session_state["w_forms_from_file"] = parsed["w_forms"]
+                st.session_state["old_ticker_map"] = parsed["old_ticker_map"]
 
                 st.session_state["_w_applied_hash"] = _hash
                 st.session_state.pop("sb_extreme", None)
                 st.session_state.pop("sb_currency", None)
                 st.cache_data.clear()
                 st.success(
-                    f"W={len(parsed['w_forms'])}, дата={parsed['extreme_date']}, "
-                    f"валюта={parsed['currency']}"
+                    f"W={len(parsed['w_forms'])}, старых тикеров={len(parsed['old_ticker_map'])}, "
+                    f"дата={parsed['extreme_date']}, валюта={parsed['currency']}"
                 )
                 st.rerun()
             except Exception as e:
@@ -206,6 +324,7 @@ with st.sidebar:
         key="sb_currency",
         on_change=_sync,
         args=("sb_currency", "currency"),
+        help="USD и USDT считаются одной валютой",
     )
 
     st.checkbox(
@@ -235,7 +354,11 @@ with st.sidebar:
 # Данные
 # ============================================================
 G = state.get_state()["global"]
-df_stocks = load_market_data(G["extreme_date"])
+currency = (G.get("currency") or "USD").upper()
+old_ticker_map = st.session_state.get("old_ticker_map", {})
+old_map_items = tuple(sorted(old_ticker_map.items()))
+
+df_stocks = load_market_data(G["extreme_date"], currency, old_map_items)
 
 _tickers = (
     tuple(df_stocks["SECID"].dropna().astype(str).str.upper().unique())
@@ -261,8 +384,16 @@ if G.get("w_formations") != _w_forms:
 
 st.caption(
     f"Тикеров: **{len(df_stocks)}** · W-формаций: **{len(_w_forms)}** "
-    f"(источник: {_w_source}) · Дата экстремума: **{G['extreme_date']}**"
+    f"(источник: {_w_source}) · Дата экстремума: **{G['extreme_date']}** · "
+    f"Валюта: **{currency}**"
 )
+
+_COL_CONFIG = {
+    "Лого": st.column_config.ImageColumn("Лого", width="small"),
+    "Тикер": st.column_config.LinkColumn("Тикер", display_text=r"tick=([^&]+)"),
+    "Сумма баллов": st.column_config.NumberColumn("Сумма баллов", format="%d"),
+    "№": st.column_config.NumberColumn("№", format="%d"),
+}
 
 
 # ============================================================
@@ -272,14 +403,36 @@ tab_market, tab_rating, tab_calc = st.tabs(
     ["Обзор рынка", "Рейтинг силы", "Калькулятор сделок"]
 )
 
+
+# ---------- ОБЗОР РЫНКА ----------
 with tab_market:
     st.subheader("Обзор рынка")
-    if not df_stocks.empty:
-        cols = [c for c in ["RANK", "SECID", "SHORTNAME", "PRICE", "EXT_PRICE",
-                            "VALTODAY", "CHANGE_24H"] if c in df_stocks.columns]
-        st.dataframe(df_stocks[cols].head(100), width="stretch", hide_index=True)
-    else:
+    if df_stocks.empty:
         st.warning("Не удалось загрузить данные CMC.")
+    else:
+        df_m = df_stocks.copy()
+        df_m["TICKER_URL"] = df_m.apply(
+            lambda r: make_ticker_url(r.get("SLUG"), r.get("SECID")), axis=1
+        )
+        if "RANK" in df_m.columns:
+            df_m = df_m.sort_values("RANK", na_position="last")
+
+        df_m = df_m.head(200)
+        disp = pd.DataFrame({
+            "Лого": df_m["LOGO"].fillna("") if "LOGO" in df_m.columns else "",
+            "№": pd.to_numeric(df_m["RANK"], errors="coerce").fillna(0).astype(int)
+                 if "RANK" in df_m.columns else 0,
+            "Тикер": df_m["TICKER_URL"],
+            "Название": df_m["SHORTNAME"].fillna(""),
+            "Категории CMC": df_m["CATEGORIES"].fillna("—") if "CATEGORIES" in df_m.columns else "—",
+            "Рыночная цена": df_m["PRICE"].map(lambda v: fmt_price_ru(v, currency)),
+            "Цена на экстремуме": df_m["EXT_PRICE"].map(lambda v: fmt_price_ru(v, currency)),
+            "Объём 24ч": df_m["VALTODAY"].map(lambda v: fmt_price_ru(v, currency))
+                         if "VALTODAY" in df_m.columns else "",
+            "Изм. 24ч, %": df_m["CHANGE_24H"].map(fmt_pct_ru)
+                           if "CHANGE_24H" in df_m.columns else "",
+        })
+        st.dataframe(disp, column_config=_COL_CONFIG, width="stretch", height=650, hide_index=True)
 
 
 # ---------- РЕЙТИНГ ----------
@@ -299,9 +452,6 @@ with tab_rating:
         if df_ranked.empty:
             st.warning("Рейтинг пуст: RANK отсутствует в данных CMC.")
         else:
-            # --------------------------------------------------------
-            # Подготовка W-формации для фильтра и отображения
-            # --------------------------------------------------------
             def _w_label(ticker: str) -> str:
                 t = str(ticker).upper()
                 if _w_source == "файл" and w_file is not None:
@@ -310,14 +460,11 @@ with tab_rating:
 
             df_ranked["w_form"] = df_ranked["SECID"].map(_w_label)
 
-            # --------------------------------------------------------
-            # ФИЛЬТРЫ
-            # --------------------------------------------------------
+            # ---------- ФИЛЬТРЫ ----------
             with st.container(border=True):
                 st.markdown("**Фильтры**")
 
                 f_col1, f_col2, f_col3 = st.columns([1.3, 1.5, 1.2])
-
                 with f_col1:
                     search_q = st.text_input(
                         "Поиск по имени / тикеру",
@@ -325,7 +472,6 @@ with tab_rating:
                         key="flt_search",
                         placeholder="Например: BTC, Ethereum…",
                     )
-
                 with f_col2:
                     score_min, score_max = st.slider(
                         "Сумма баллов",
@@ -335,7 +481,6 @@ with tab_rating:
                         step=1,
                         key="flt_score",
                     )
-
                 with f_col3:
                     w_options = sorted(df_ranked["w_form"].dropna().unique().tolist())
                     w_selected = st.multiselect(
@@ -347,10 +492,9 @@ with tab_rating:
                     )
 
                 f_col4, f_col5, f_col6 = st.columns([1, 1, 1.6])
-
                 with f_col4:
                     price_min = st.number_input(
-                        "Цена от ($)",
+                        f"Цена от ({currency})",
                         min_value=0.0,
                         value=0.0,
                         step=0.01,
@@ -358,10 +502,9 @@ with tab_rating:
                         key="flt_price_min",
                         help="0 — без нижней границы",
                     )
-
                 with f_col5:
                     price_max = st.number_input(
-                        "Цена до ($)",
+                        f"Цена до ({currency})",
                         min_value=0.0,
                         value=0.0,
                         step=0.01,
@@ -369,7 +512,6 @@ with tab_rating:
                         key="flt_price_max",
                         help="0 — без верхней границы",
                     )
-
                 with f_col6:
                     strength_mode = st.selectbox(
                         "Сила актива",
@@ -383,10 +525,8 @@ with tab_rating:
                         key="flt_strength",
                     )
 
-            # Применяем фильтры к df_ranked (числовые колонки ещё на месте)
             df_f = df_ranked.copy()
 
-            # 1) Поиск по имени/тикеру
             if search_q.strip():
                 q = search_q.strip().lower()
                 mask_q = (
@@ -395,14 +535,11 @@ with tab_rating:
                 )
                 df_f = df_f[mask_q]
 
-            # 2) По баллам
             df_f = df_f[df_f["total_score"].between(score_min, score_max, inclusive="both")]
 
-            # 3) По W-формации
             if w_selected:
                 df_f = df_f[df_f["w_form"].isin(w_selected)]
 
-            # 4) По цене
             price_series = pd.to_numeric(df_f["PRICE"], errors="coerce").fillna(0.0)
             if price_min > 0:
                 df_f = df_f[price_series >= price_min]
@@ -410,7 +547,6 @@ with tab_rating:
             if price_max > 0:
                 df_f = df_f[price_series <= price_max]
 
-            # 5) По силе актива
             if strength_mode == "Только с данными":
                 ext_s = pd.to_numeric(df_f["EXT_PRICE"], errors="coerce").fillna(0.0)
                 prc_s = pd.to_numeric(df_f["PRICE"], errors="coerce").fillna(0.0)
@@ -422,7 +558,6 @@ with tab_rating:
                 ext_s = pd.to_numeric(df_f["EXT_PRICE"], errors="coerce").fillna(0.0)
                 df_f = df_f[(ext_s > 0) & (df_f["strength"] < 0)]
 
-            # Сортировка после фильтрации
             sort_cols = ["total_score"]
             sort_asc = [False]
             if "_rank_num" in df_f.columns:
@@ -435,49 +570,31 @@ with tab_rating:
             if df_f.empty:
                 st.info("По заданным фильтрам ничего не найдено. Попробуйте смягчить условия.")
             else:
-                show_cols = {
-                    "RANK": "№",
-                    "SECID": "Тикер",
-                    "SHORTNAME": "Название",
-                    "PRICE": "Рыночная цена",
-                    "EXT_PRICE": "Цена на экстремуме",
-                    "strength": "Сила актива, %",
-                    "w_form": "W формация",
-                    "total_score": "Сумма баллов",
-                }
-                avail = {k: v for k, v in show_cols.items() if k in df_f.columns}
-                df_show = df_f[list(avail.keys())].copy()
-                df_show.columns = list(avail.values())
+                df_f["TICKER_URL"] = df_f.apply(
+                    lambda r: make_ticker_url(r.get("SLUG"), r.get("SECID")), axis=1
+                )
 
-                # Сохраняем числовые значения силы для раскраски (индекс совпадает с df_show)
-                strength_vals = df_f["strength"].astype(float).copy()
+                disp = pd.DataFrame({
+                    "Лого": df_f["LOGO"].fillna("") if "LOGO" in df_f.columns else "",
+                    "№": pd.to_numeric(df_f["RANK"], errors="coerce").fillna(0).astype(int),
+                    "Тикер": df_f["TICKER_URL"],
+                    "Название": df_f["SHORTNAME"].fillna(""),
+                    "Категории CMC": df_f["CATEGORIES"].fillna("—")
+                                     if "CATEGORIES" in df_f.columns else "—",
+                    "Рыночная цена": df_f["PRICE"].map(lambda v: fmt_price_ru(v, currency)),
+                    "Цена на экстремуме": df_f["EXT_PRICE"].map(lambda v: fmt_price_ru(v, currency)),
+                    "Сила актива, %": df_f["strength"].map(fmt_strength_emoji),
+                    "W формация": df_f["w_form"],
+                    "Сумма баллов": df_f["total_score"].astype(int),
+                })
 
-                # Форматируем цены и проценты
-                for col in ("Рыночная цена", "Цена на экстремуме"):
-                    if col in df_show.columns:
-                        df_show[col] = df_show[col].map(fmt_price_ru)
-
-                if "Сила актива, %" in df_show.columns:
-                    df_show["Сила актива, %"] = df_show["Сила актива, %"].map(fmt_pct_ru)
-
-                def _paint_strength(col_series: pd.Series) -> list[str]:
-                    styles = []
-                    for idx in col_series.index:
-                        v = float(strength_vals.loc[idx]) if idx in strength_vals.index else 0.0
-                        if v > 0:
-                            styles.append("background-color: #16a34a; color: white;")
-                        elif v < 0:
-                            styles.append("background-color: #dc2626; color: white;")
-                        else:
-                            styles.append("")
-                    return styles
-
-                try:
-                    styled = df_show.style.apply(_paint_strength, subset=["Сила актива, %"])
-                except Exception:
-                    styled = df_show
-
-                st.dataframe(styled, width="stretch", height=700, hide_index=True)
+                st.dataframe(
+                    disp,
+                    column_config=_COL_CONFIG,
+                    width="stretch",
+                    height=700,
+                    hide_index=True,
+                )
 
                 st.caption(
                     "Баллы: Ранг (rank 1 = 100, rank 2 = 99, …) + "
@@ -486,9 +603,41 @@ with tab_rating:
                 )
 
 
+# ---------- КАЛЬКУЛЯТОР ----------
 with tab_calc:
     st.subheader("Калькулятор сделок")
     st.info("Модуль будет добавлен в следующей версии.")
+
+    if not df_stocks.empty:
+        st.markdown("**Справочник активов (логотипы, ссылки CMC, категории)**")
+        df_ref = df_stocks.copy()
+        if _w_file:
+            wanted = set(_w_file.keys())
+            df_ref = df_ref[df_ref["SECID"].astype(str).str.upper().isin(wanted)]
+        if "RANK" in df_ref.columns:
+            df_ref = df_ref.sort_values("RANK", na_position="last")
+        df_ref = df_ref.head(200)
+
+        df_ref["TICKER_URL"] = df_ref.apply(
+            lambda r: make_ticker_url(r.get("SLUG"), r.get("SECID")), axis=1
+        )
+        df_ref["w_form"] = df_ref["SECID"].astype(str).str.upper().map(
+            lambda t: _w_forms.get(t, "—")
+        )
+
+        disp_ref = pd.DataFrame({
+            "Лого": df_ref["LOGO"].fillna("") if "LOGO" in df_ref.columns else "",
+            "№": pd.to_numeric(df_ref["RANK"], errors="coerce").fillna(0).astype(int)
+                 if "RANK" in df_ref.columns else 0,
+            "Тикер": df_ref["TICKER_URL"],
+            "Название": df_ref["SHORTNAME"].fillna(""),
+            "Категории CMC": df_ref["CATEGORIES"].fillna("—")
+                             if "CATEGORIES" in df_ref.columns else "—",
+            "Рыночная цена": df_ref["PRICE"].map(lambda v: fmt_price_ru(v, currency)),
+            "Цена на экстремуме": df_ref["EXT_PRICE"].map(lambda v: fmt_price_ru(v, currency)),
+            "W формация": df_ref["w_form"],
+        })
+        st.dataframe(disp_ref, column_config=_COL_CONFIG, width="stretch", height=500, hide_index=True)
 
 try:
     state.autosave()
