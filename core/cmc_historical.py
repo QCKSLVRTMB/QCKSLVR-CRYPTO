@@ -13,8 +13,11 @@ from urllib3.util.retry import Retry
 
 log = logging.getLogger(__name__)
 
+# Текущий листинг (без 's' в listings)
 CMC_LIST_URL = "https://api.coinmarketcap.com/data-api/v3/cryptocurrency/listing"
-CMC_HIST_URL = "https://api.coinmarketcap.com/data-api/v3/cryptocurrency/listing/historical"
+# Исторический снимок (с 's' в listings)
+CMC_HIST_URL = "https://api.coinmarketcap.com/data-api/v3/cryptocurrency/listings/historical"
+# OHLC (для W-формаций)
 CMC_OHLC_URL = "https://api.coinmarketcap.com/data-api/v3/cryptocurrency/ohlcv/historical"
 
 _session = requests.Session()
@@ -41,7 +44,7 @@ _session.headers.update({
 
 
 def _parse_listing(payload: dict, convert: str) -> list[dict]:
-    """Парсит cryptoCurrencyList → список строк (с RANK)."""
+    """Парсит cryptoCurrencyList (текущий листинг)."""
     data = payload.get("data", {}) or {}
     coins = data.get("cryptoCurrencyList") or data.get("cryptoCurrency") or []
     rows = []
@@ -85,7 +88,53 @@ def _parse_listing(payload: dict, convert: str) -> list[dict]:
     return rows
 
 
+def _parse_historical_listing(payload: list | dict, convert_id: int = 2781) -> list[dict]:
+    """
+    Парсит исторический снимок CMC.
+    Ответ — 'плоский' список (или dict с 'data' как списком).
+    Внутри каждой монеты quotes — список, где name == 'USD' (или convert_id).
+    """
+    if isinstance(payload, dict):
+        data = payload.get("data")
+    else:
+        data = payload
+
+    if not isinstance(data, list):
+        return []
+
+    rows = []
+    for c in data:
+        quotes = c.get("quotes") or []
+        price = None
+        for q in quotes:
+            # В историческом ответе convert — это convertId (2781 = USD)
+            if q.get("convertId") == convert_id or str(q.get("name", "")).upper() == "USD":
+                price = q.get("price")
+                break
+        if price is None:
+            continue
+
+        rank_raw = c.get("cmcRank") or c.get("rank")
+        try:
+            rank_int = int(rank_raw) if rank_raw is not None else None
+        except (TypeError, ValueError):
+            rank_int = None
+
+        try:
+            rows.append({
+                "SECID": str(c.get("symbol", "")).upper().strip(),
+                "SHORTNAME": c.get("name") or str(c.get("symbol", "")).upper(),
+                "PRICE": float(price),
+                "CMC_ID": c.get("id"),
+                "RANK": rank_int,
+            })
+        except (TypeError, ValueError):
+            continue
+    return rows
+
+
 def _fetch_listing_pages(url: str, params_base: dict, max_coins: int = 5000) -> list[dict]:
+    """Пагинация для текущего листинга."""
     all_rows: list[dict] = []
     start = 1
     limit = 5000
@@ -131,37 +180,45 @@ def fetch_cmc_historical_snapshot(
 ) -> pd.DataFrame:
     """
     Цены CMC на дату date_iso ('YYYY-MM-DD').
-    Основной путь: /listing?date=YYYY-MM-DD (так делает сам coinmarketcap.com/historical/).
-    Fallback: /listing/historical?date=...
+    Эндпоинт: /listings/historical (с 's' в listings), ответ — список.
     """
-    # 1) Основной — /listing с параметром date
-    rows = _fetch_listing_pages(
-        CMC_LIST_URL,
-        {
-            "convert": convert.upper(),
-            "cryptoType": "all",
-            "tagType": "all",
-            "audited": "false",
-            "date": date_iso,
-        },
-        max_coins=max_coins,
-    )
+    convert_id = 2781 if convert.upper() == "USD" else 2781  # fallback USD
 
-    # 2) Fallback — /listing/historical
-    if not rows:
-        log.warning("CMC historical: основной путь пуст, пробуем /historical")
-        rows = _fetch_listing_pages(
-            CMC_HIST_URL,
-            {"date": date_iso, "convert": convert.upper()},
-            max_coins=max_coins,
-        )
+    all_rows: list[dict] = []
+    start = 1
+    limit = 5000
+
+    while start <= max_coins:
+        params = {
+            "date": date_iso,
+            "start": start,
+            "limit": limit,
+            "convertId": convert_id,
+        }
+        try:
+            r = _session.get(CMC_HIST_URL, params=params, timeout=20)
+            if r.status_code != 200:
+                log.warning("CMC HIST %s → HTTP %s", date_iso, r.status_code)
+                break
+            payload = r.json()
+        except Exception as e:
+            log.warning("CMC HIST request failed: %s", e)
+            break
+
+        rows = _parse_historical_listing(payload, convert_id=convert_id)
+        if not rows:
+            break
+        all_rows.extend(rows)
+        if len(rows) < limit:
+            break
+        start += limit
 
     cols = ["SECID", "PRICE", "SHORTNAME", "CMC_ID", "RANK"]
-    if not rows:
+    if not all_rows:
         log.warning("CMC historical (%s): пустой ответ", date_iso)
         return pd.DataFrame(columns=cols)
 
-    df = pd.DataFrame(rows)
+    df = pd.DataFrame(all_rows)
     df = df[df["SECID"].astype(bool)]
     df = df.drop_duplicates(subset=["SECID"], keep="first").reset_index(drop=True)
     return df
