@@ -1,18 +1,18 @@
 # core/cmc_historical.py
 """
 CoinMarketCap:
-  - текущие цены/логотипы/слаги/категории/date_added:
-      1) Pro API /v1/cryptocurrency/listings/latest (если CMC_API_KEY в secrets)
-      2) fallback: data-api /v3/cryptocurrency/listing (без date_added)
-  - исторический снимок:
-      1) web-api.coinmarketcap.com/v1/cryptocurrency/listings/historical
-      2) data-api /v3/cryptocurrency/listings/historical (USD)
-      3) HTML-таблица https://coinmarketcap.com/ru/historical/YYYYMMDD/
-  - OHLC для W-формаций → data-api /v3/cryptocurrency/ohlcv/historical
+  - текущие цены/date_added → Pro API (если CMC_API_KEY) → fallback data-api
+  - исторический снимок → перебор всех источников и выбор самого полного:
+      1) web-api v1 /listings/historical
+      2) data-api v3 /listings/historical (с поддержкой cryptoCurrencyList)
+      3) Pro API /v1/cryptocurrency/listings/historical (если ключ и тариф)
+      4) HTML /ru/historical/YYYYMMDD/ — __NEXT_DATA__, __next_f, таблица + пагинация
+  - OHLC для W-формаций → data-api /ohlcv/historical
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import time
@@ -32,6 +32,7 @@ CMC_HIST_V1_URL = "https://web-api.coinmarketcap.com/v1/cryptocurrency/listings/
 CMC_OHLC_URL = "https://api.coinmarketcap.com/data-api/v3/cryptocurrency/ohlcv/historical"
 CMC_HIST_HTML = "https://coinmarketcap.com/ru/historical/{date_compact}/"
 CMC_PRO_LATEST_URL = "https://pro-api.coinmarketcap.com/v1/cryptocurrency/listings/latest"
+CMC_PRO_HIST_URL = "https://pro-api.coinmarketcap.com/v1/cryptocurrency/listings/historical"
 
 _session = requests.Session()
 _session.mount(
@@ -57,15 +58,11 @@ _session.headers.update({
 
 
 def _cmc_convert(currency: str) -> str:
-    """USD и USDT для CMC — одна и та же валюта."""
     c = (currency or "USD").strip().upper()
-    if c in ("USDT", "USD"):
-        return "USD"
-    return c
+    return "USD" if c in ("USDT", "USD") else c
 
 
 def _get_cmc_api_key() -> str:
-    """Читает CMC_API_KEY из st.secrets (или пустую строку)."""
     try:
         import streamlit as st
         return str(st.secrets.get("CMC_API_KEY", "") or "").strip()
@@ -74,11 +71,18 @@ def _get_cmc_api_key() -> str:
 
 
 def _parse_price_text(txt: str) -> float | None:
-    """Устойчивый парсер цены из HTML: $16,444.63 / 16 444,63 / $0.00000927."""
     if not txt:
         return None
     s = str(txt).strip()
     s = s.replace("\u00a0", " ").replace("\u202f", " ")
+
+    # Научная нотация: 1.23e-8
+    m = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*[eE]\s*([+-]?\d+)", s)
+    if m:
+        try:
+            return float(f"{m.group(1)}e{m.group(2)}")
+        except (TypeError, ValueError):
+            pass
 
     s = re.sub(r"[^0-9.,\-]", "", s)
     if not s or s in ("-", ".", ","):
@@ -130,7 +134,6 @@ def _extract_categories(c: dict) -> str:
 
 
 def _parse_pro_listing(payload: dict, convert: str = "USD") -> list[dict]:
-    """Парсер ответа CMC Pro API /v1/cryptocurrency/listings/latest."""
     coins = payload.get("data") or []
     convert_u = convert.upper()
     rows = []
@@ -169,14 +172,9 @@ def _parse_pro_listing(payload: dict, convert: str = "USD") -> list[dict]:
 
 
 def _fetch_pro_listings_latest(api_key: str, convert: str = "USD", max_coins: int = 5000) -> list[dict]:
-    """Запрос к CMC Pro API /v1/cryptocurrency/listings/latest (есть date_added)."""
     if not api_key:
         return []
-
-    headers = {
-        "X-CMC_PRO_API_KEY": api_key,
-        "Accept": "application/json",
-    }
+    headers = {"X-CMC_PRO_API_KEY": api_key, "Accept": "application/json"}
     all_rows: list[dict] = []
     start = 1
     limit = min(5000, max_coins)
@@ -190,7 +188,7 @@ def _fetch_pro_listings_latest(api_key: str, convert: str = "USD", max_coins: in
                 timeout=25,
             )
             if r.status_code != 200:
-                log.warning("CMC Pro listings/latest → HTTP %s: %s", r.status_code, r.text[:200])
+                log.warning("CMC Pro latest → HTTP %s: %s", r.status_code, r.text[:200])
                 break
             payload = r.json()
             status = payload.get("status") or {}
@@ -199,21 +197,18 @@ def _fetch_pro_listings_latest(api_key: str, convert: str = "USD", max_coins: in
                 break
             rows = _parse_pro_listing(payload, convert)
         except Exception as e:
-            log.warning("CMC Pro listings/latest failed: %s", e)
+            log.warning("CMC Pro latest failed: %s", e)
             break
-
         if not rows:
             break
         all_rows.extend(rows)
         if len(rows) < limit:
             break
         start += limit
-
     return all_rows
 
 
 def _parse_listing(payload: dict, convert: str) -> list[dict]:
-    """Парсер data-api /v3/cryptocurrency/listing (без date_added)."""
     data = payload.get("data", {}) or {}
     coins = data.get("cryptoCurrencyList") or data.get("cryptoCurrency") or []
     convert_u = convert.upper()
@@ -276,26 +271,19 @@ def _parse_listing(payload: dict, convert: str) -> list[dict]:
 
 
 def fetch_cmc_current_snapshot(convert: str = "USD", max_coins: int = 5000) -> pd.DataFrame:
-    """
-    Текущие цены/ранги/date_added.
-    1) Pro API /v1/cryptocurrency/listings/latest — если есть CMC_API_KEY (даёт date_added).
-    2) fallback: data-api /v3/cryptocurrency/listing — без date_added (будет пусто).
-    """
     convert_param = _cmc_convert(convert)
     cols = [
         "SECID", "SHORTNAME", "PRICE", "VALTODAY", "CHANGE_24H",
         "CMC_ID", "RANK", "LOGO", "SLUG", "CATEGORIES", "MARKET_CAP", "DATE_ADDED",
     ]
 
-    # 1) Pro API (если ключ есть)
     api_key = _get_cmc_api_key()
     all_rows: list[dict] = []
     if api_key:
         all_rows = _fetch_pro_listings_latest(api_key, convert=convert_param, max_coins=max_coins)
         if all_rows:
-            log.info("CMC current: Pro API, получено %d монет", len(all_rows))
+            log.info("CMC current: Pro API, %d монет", len(all_rows))
 
-    # 2) Fallback: internal data-api
     if not all_rows:
         start, limit = 1, 5000
         while start <= max_coins:
@@ -338,7 +326,7 @@ def fetch_cmc_current_snapshot(convert: str = "USD", max_coins: int = 5000) -> p
 
 
 # ============================================================
-# ИСТОРИЧЕСКИЙ СНИМОК (без изменений)
+# ИСТОРИЧЕСКИЙ СНИМОК — все источники, выбор самого полного
 # ============================================================
 def _parse_v1_historical(payload: dict, convert: str = "USD") -> list[dict]:
     data = payload.get("data") if isinstance(payload, dict) else payload
@@ -351,9 +339,9 @@ def _parse_v1_historical(payload: dict, convert: str = "USD") -> list[dict]:
         if not symbol:
             continue
         quote = c.get("quote") or {}
-        q = quote.get(convert_u)
-        if q is None and convert_u == "USD":
-            q = quote.get("USD")
+        if not isinstance(quote, dict):
+            continue
+        q = quote.get(convert_u) or quote.get("USD") or {}
         if not isinstance(q, dict):
             continue
         price = q.get("price")
@@ -409,7 +397,12 @@ def _fetch_historical_v1(date_iso: str, convert: str = "USD", max_coins: int = 5
             if r.status_code != 200:
                 log.warning("CMC v1 hist (%s, %s) → HTTP %s", date_iso, convert_param, r.status_code)
                 break
-            rows = _parse_v1_historical(r.json(), convert=convert_param)
+            payload = r.json()
+            status = payload.get("status") or {}
+            if status.get("error_code") not in (0, None):
+                log.warning("CMC v1 status error: %s", status)
+                break
+            rows = _parse_v1_historical(payload, convert=convert_param)
         except Exception as e:
             log.warning("CMC v1 hist failed: %s", e)
             break
@@ -423,35 +416,59 @@ def _fetch_historical_v1(date_iso: str, convert: str = "USD", max_coins: int = 5
 
 
 def _parse_v3_historical(payload: dict | list, convert_id: int = 2781) -> list[dict]:
-    data = payload.get("data") if isinstance(payload, dict) else payload
+    """Поддерживает {data: [...]} И {data: {cryptoCurrencyList: [...]}}."""
+    if isinstance(payload, dict):
+        data = payload.get("data")
+        if isinstance(data, dict):
+            data = data.get("cryptoCurrencyList") or data.get("cryptoCurrency") or []
+    elif isinstance(payload, list):
+        data = payload
+    else:
+        data = []
+
     if not isinstance(data, list):
         return []
+
     rows = []
     for c in data:
         symbol = str(c.get("symbol", "")).upper().strip()
         if not symbol:
             continue
+
         price = None
-        quotes = c.get("quotes") or []
+        quotes = c.get("quotes") or c.get("quote")
         if isinstance(quotes, list):
             for q in quotes:
                 if q.get("convertId") == convert_id or str(q.get("name", "")).upper() == "USD":
                     price = q.get("price")
                     break
+        elif isinstance(quotes, dict):
+            q = quotes.get("USD") or {}
+            price = q.get("price")
+
         if price is None:
             continue
-        rank_raw = c.get("cmcRank") or c.get("rank")
+
+        rank_raw = c.get("cmcRank") or c.get("rank") or c.get("cmc_rank")
         try:
             rank_int = int(rank_raw) if rank_raw is not None else None
         except (TypeError, ValueError):
             rank_int = None
+
+        cid = c.get("id")
+        logo = c.get("logo") or (
+            f"https://s2.coinmarketcap.com/static/img/coins/64x64/{cid}.png" if cid else ""
+        )
+
         try:
             rows.append({
                 "SECID": symbol,
                 "PRICE": float(price),
                 "SHORTNAME": c.get("name") or symbol,
-                "CMC_ID": c.get("id"),
+                "CMC_ID": cid,
                 "RANK": rank_int,
+                "LOGO": logo or "",
+                "SLUG": c.get("slug") or symbol.lower(),
             })
         except (TypeError, ValueError):
             continue
@@ -486,6 +503,44 @@ def _fetch_historical_v3(date_iso: str, convert: str = "USD", max_coins: int = 5
     return all_rows
 
 
+def _fetch_historical_pro(date_iso: str, convert: str = "USD", max_coins: int = 5000) -> list[dict]:
+    """Pro API /listings/historical — только Business+ (иначе 1006 Not Authorized)."""
+    api_key = _get_cmc_api_key()
+    if not api_key:
+        return []
+    headers = {"X-CMC_PRO_API_KEY": api_key, "Accept": "application/json"}
+    all_rows: list[dict] = []
+    start, limit = 1, 5000
+    while start <= max_coins:
+        try:
+            r = _session.get(
+                CMC_PRO_HIST_URL,
+                headers=headers,
+                params={"date": date_iso, "start": start, "limit": limit, "convert": convert.upper()},
+                timeout=25,
+            )
+            if r.status_code != 200:
+                log.warning("CMC Pro hist (%s) → HTTP %s", date_iso, r.status_code)
+                break
+            payload = r.json()
+            status = payload.get("status") or {}
+            if status.get("error_code") not in (0, None):
+                log.warning("CMC Pro hist status error: %s", status)
+                break
+            rows = _parse_pro_listing(payload, convert=convert)
+        except Exception as e:
+            log.warning("CMC Pro hist failed: %s", e)
+            break
+        if not rows:
+            break
+        all_rows.extend(rows)
+        if len(rows) < limit:
+            break
+        start += limit
+    return all_rows
+
+
+# ---------- HTML: таблица + __NEXT_DATA__ + __next_f ----------
 def _parse_html_table(html: str) -> list[dict]:
     soup = BeautifulSoup(html, "lxml")
     rows: list[dict] = []
@@ -497,7 +552,9 @@ def _parse_html_table(html: str) -> list[dict]:
             continue
 
         def _cell(cls_suffix: str, fallback_idx: int):
-            td = tr.find("td", class_=lambda c: c and cls_suffix in c)
+            td = tr.find("td", class_=lambda c: c and (
+                cls_suffix in " ".join(c) if isinstance(c, list) else cls_suffix in c
+            ))
             return td if td is not None else (tds[fallback_idx] if fallback_idx < len(tds) else None)
 
         td_rank = _cell("sort-by__rank", 0)
@@ -543,21 +600,188 @@ def _parse_html_table(html: str) -> list[dict]:
     return rows
 
 
+def _extract_coin_list_recursive(obj: Any) -> list[dict] | None:
+    if isinstance(obj, list):
+        if obj and isinstance(obj[0], dict) and "symbol" in obj[0] and (
+            "quote" in obj[0] or "quotes" in obj[0]
+        ):
+            return obj
+        for item in obj:
+            found = _extract_coin_list_recursive(item)
+            if found:
+                return found
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            found = _extract_coin_list_recursive(v)
+            if found:
+                return found
+    return None
+
+
+def _rows_from_generic(coins: list[dict], convert: str = "USD") -> list[dict]:
+    convert_u = convert.upper()
+    rows = []
+    for c in coins:
+        symbol = str(c.get("symbol", "")).upper().strip()
+        if not symbol:
+            continue
+        price = None
+        q = c.get("quote")
+        if isinstance(q, dict):
+            for k in (convert_u, "USD", "USDT"):
+                if k in q and isinstance(q[k], dict):
+                    price = q[k].get("price")
+                    if price is not None:
+                        break
+        if price is None and isinstance(c.get("quotes"), list):
+            for qq in c["quotes"]:
+                if str(qq.get("name", "")).upper() in (convert_u, "USD") or qq.get("convertId") == 2781:
+                    price = qq.get("price")
+                    if price is not None:
+                        break
+        if price is None:
+            continue
+
+        rank_raw = c.get("cmcRank") or c.get("cmc_rank") or c.get("rank")
+        try:
+            rank_int = int(rank_raw) if rank_raw is not None else None
+        except (TypeError, ValueError):
+            rank_int = None
+
+        cid = c.get("id")
+        logo = c.get("logo") or (
+            f"https://s2.coinmarketcap.com/static/img/coins/64x64/{cid}.png" if cid else ""
+        )
+        try:
+            rows.append({
+                "SECID": symbol,
+                "PRICE": float(price),
+                "SHORTNAME": c.get("name") or symbol,
+                "CMC_ID": cid,
+                "RANK": rank_int,
+                "LOGO": logo or "",
+                "SLUG": c.get("slug") or symbol.lower(),
+            })
+        except (TypeError, ValueError):
+            continue
+    return rows
+
+
+def _parse_next_data(html: str, convert: str = "USD") -> list[dict]:
+    soup = BeautifulSoup(html, "lxml")
+    script = soup.find("script", id="__NEXT_DATA__")
+    if script and script.string:
+        try:
+            payload = json.loads(script.string)
+            coins = _extract_coin_list_recursive(payload)
+            if coins:
+                return _rows_from_generic(coins, convert=convert)
+        except Exception as e:
+            log.warning("CMC __NEXT_DATA__ parse error: %s", e)
+    return []
+
+
+def _parse_next_flight(html: str, convert: str = "USD") -> list[dict]:
+    chunks = re.findall(r'self\.__next_f\.push\(\[\s*\d+\s*,\s*"(.*?)"\s*\]\)', html, re.DOTALL)
+    if not chunks:
+        return []
+    decoded_parts = []
+    for ch in chunks:
+        try:
+            decoded_parts.append(json.loads(f'"{ch}"'))
+        except Exception:
+            decoded_parts.append(ch.replace('\\"', '"').replace("\\\\", "\\"))
+    text = "".join(decoded_parts)
+
+    # Ищем в тексте JSON-фрагменты с монетами
+    rows = []
+    for m in re.finditer(r'"symbol"\s*:\s*"([^"]+)"', text):
+        sym = m.group(1).upper().strip()
+        if not sym or len(sym) > 20:
+            continue
+        # обрезаем область вокруг символа
+        start = max(0, m.start() - 500)
+        end = min(len(text), m.end() + 2000)
+        chunk = text[start:end]
+
+        mp = re.search(r'"price"\s*:\s*([0-9.eE+\-]+)', chunk)
+        if not mp:
+            continue
+        try:
+            price_val = float(mp.group(1))
+        except ValueError:
+            continue
+        if price_val <= 0:
+            continue
+
+        mn = re.search(r'"name"\s*:\s*"([^"]+)"', chunk)
+        mr = re.search(r'"(?:cmcRank|cmc_rank|rank)"\s*:\s*(\d+)', chunk)
+        mi = re.search(r'"id"\s*:\s*(\d+)', chunk)
+
+        rows.append({
+            "SECID": sym,
+            "PRICE": price_val,
+            "SHORTNAME": mn.group(1) if mn else sym,
+            "CMC_ID": int(mi.group(1)) if mi else None,
+            "RANK": int(mr.group(1)) if mr else None,
+            "LOGO": f"https://s2.coinmarketcap.com/static/img/coins/64x64/{mi.group(1)}.png" if mi else "",
+            "SLUG": sym.lower(),
+        })
+
+    # dedupe by SECID, оставляя первый
+    seen = set()
+    unique = []
+    for r in rows:
+        if r["SECID"] in seen:
+            continue
+        seen.add(r["SECID"])
+        unique.append(r)
+    return unique
+
+
 def _fetch_historical_html(date_iso: str, convert: str = "USD", max_pages: int = 10) -> list[dict]:
     date_compact = date_iso.replace("-", "")
     base_url = CMC_HIST_HTML.format(date_compact=date_compact)
     convert_param = _cmc_convert(convert)
 
+    # Страница 1: сначала __NEXT_DATA__/__next_f (там полный список), потом таблица
+    try:
+        r = _session.get(base_url, timeout=30)
+        if r.status_code == 200:
+            html = r.text
+
+            rows = _parse_next_data(html, convert=convert_param)
+            if rows and len(rows) >= 100:
+                log.warning("CMC HTML __NEXT_DATA__: %d монет", len(rows))
+                return rows
+
+            rows = _parse_next_flight(html, convert=convert_param)
+            if rows and len(rows) >= 100:
+                log.warning("CMC HTML __next_f: %d монет", len(rows))
+                return rows
+
+            # Если embedded-JSON не дал, парсим таблицу страницы 1
+            first_page_rows = _parse_html_table(html)
+        else:
+            log.warning("CMC HTML page 1 (%s) → HTTP %s", date_iso, r.status_code)
+            first_page_rows = []
+    except Exception as e:
+        log.warning("CMC HTML page 1 failed: %s", e)
+        first_page_rows = []
+
     all_rows: list[dict] = []
     seen_syms: set[str] = set()
+    for x in first_page_rows:
+        seen_syms.add(x["SECID"])
+    all_rows.extend(first_page_rows)
 
-    for page in range(1, max_pages + 1):
+    # Пагинация таблицы: ?page=2..max_pages
+    for page in range(2, max_pages + 1):
         params = []
         if convert_param != "USD":
             params.append(f"convert={convert_param}")
-        if page > 1:
-            params.append(f"page={page}")
-        url = base_url + ("?" + "&".join(params) if params else "")
+        params.append(f"page={page}")
+        url = base_url + "?" + "&".join(params)
 
         try:
             r = _session.get(url, timeout=30)
@@ -575,6 +799,7 @@ def _fetch_historical_html(date_iso: str, convert: str = "USD", max_pages: int =
 
         new_rows = [x for x in page_rows if x["SECID"] not in seen_syms]
         if not new_rows:
+            # сервер игнорирует ?page= (отдаёт страницу 1) — дальше бессмысленно
             break
 
         for x in new_rows:
@@ -593,37 +818,39 @@ def fetch_cmc_historical_snapshot(
     convert_param = _cmc_convert(convert)
     cols = ["SECID", "PRICE", "SHORTNAME", "CMC_ID", "RANK", "LOGO", "SLUG"]
 
-    rows = _fetch_historical_v1(date_iso, convert=convert_param, max_coins=max_coins)
+    candidates: list[tuple[int, str, list[dict]]] = []
 
-    if not rows and convert_param == "USD":
-        rows = _fetch_historical_v3(date_iso, convert="USD", max_coins=max_coins)
+    for name, fn, kwargs in [
+        ("v1",  _fetch_historical_v1,   {"convert": convert_param, "max_coins": max_coins}),
+        ("v3",  _fetch_historical_v3,   {"convert": "USD",         "max_coins": max_coins}),
+        ("pro", _fetch_historical_pro,  {"convert": convert_param, "max_coins": max_coins}),
+        ("html", _fetch_historical_html, {"convert": convert_param, "max_pages": 10}),
+    ]:
+        try:
+            if name == "v3" and convert_param != "USD":
+                continue
+            rows = fn(date_iso, **kwargs)
+            if rows:
+                log.warning("CMC historical %s: %d монет", name, len(rows))
+                candidates.append((len(rows), name, rows))
+        except Exception as e:
+            log.warning("CMC historical %s failed: %s", name, e)
 
-    if not rows:
-        rows = _fetch_historical_html(date_iso, convert=convert_param, max_pages=10)
-
-    if not rows and convert_param in ("BTC", "ETH"):
-        usd_rows = _fetch_historical_v1(date_iso, convert="USD", max_coins=max_coins)
-        if not usd_rows:
-            usd_rows = _fetch_historical_v3(date_iso, convert="USD", max_coins=max_coins)
-        if not usd_rows:
-            usd_rows = _fetch_historical_html(date_iso, convert="USD", max_pages=10)
-        if usd_rows:
-            base_price = next((r["PRICE"] for r in usd_rows if r["SECID"] == convert_param), None)
-            if base_price and base_price > 0:
-                rows = [{**r, "PRICE": float(r["PRICE"]) / base_price} for r in usd_rows]
-
-    if not rows:
+    if not candidates:
         log.warning("CMC historical (%s, %s): все источники вернули пусто", date_iso, convert_param)
         return pd.DataFrame(columns=cols)
+
+    candidates.sort(key=lambda x: x[0], reverse=True)
+    n, source, rows = candidates[0]
+    log.warning("CMC historical (%s, %s): выбран %s (%d монет)", date_iso, convert_param, source, n)
 
     df = pd.DataFrame(rows)
     for col in cols:
         if col not in df.columns:
             df[col] = None
     df = df[df["SECID"].astype(bool)]
-    df = df[df["PRICE"] > 0]
+    df = df[pd.to_numeric(df["PRICE"], errors="coerce") > 0]
     df = df.drop_duplicates(subset=["SECID"], keep="first").reset_index(drop=True)
-    log.info("CMC historical (%s, %s): получено %d монет", date_iso, convert_param, len(df))
     return df
 
 
@@ -635,7 +862,7 @@ def fetch_cmc_historical_map(date_iso: str, convert: str = "USD") -> dict[str, f
 
 
 # ============================================================
-# OHLC ДЛЯ W-ФОРМАЦИЙ (без изменений)
+# OHLC ДЛЯ W-ФОРМАЦИЙ
 # ============================================================
 def fetch_cmc_ohlc(coin_id: int, days: int = 180, convert_id: int = 2781) -> pd.DataFrame:
     if not coin_id or pd.isna(coin_id):
