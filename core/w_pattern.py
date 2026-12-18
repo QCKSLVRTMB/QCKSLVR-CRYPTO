@@ -42,9 +42,9 @@ def detect_w_pattern(df: pd.DataFrame, zigzag_pct: float = 0.05) -> str:
     df: свечи D1 с колонками ['high', 'low', 'close'], отсортированы по времени.
 
     Возвращает:
-      'вверх'  — W-дно (L → H → L)              → 100 баллов
+      'вверх'  — W-дно (L → H → L)                → 100 баллов
       'рейндж' — нейтрально / недостаточно данных →  50 баллов
-      'вниз'   — M-вершина (H → L → H)          →   0 баллов
+      'вниз'   — M-вершина (H → L → H)            →   0 баллов
     """
     if df is None or len(df) < 10:
         return "рейндж"
@@ -90,14 +90,13 @@ def build_w_forms(
     Считает W-формацию для каждого тикера по свечам Bybit.
 
     Параметры:
-      tickers       — список тикеров из основного Excel (например, ['BTC','ETH',...])
-      base_currency — выбранная в сайдбаре базовая валюта (USDT/USD/BTC/ETH/RUB)
-      days_back     — глубина истории в днях (по умолчанию 180)
+      tickers       — список тикеров (например, ['BTC','ETH',...])
+      base_currency — базовая валюта (USDT/USD/BTC/ETH/RUB)
+      days_back     — глубина истории в днях
       interval      — '1d' (D1) или '1w' (W)
 
     Возвращает: {'BTC': 'вверх', 'ETH': 'рейндж', ...}
     """
-    # Локальный импорт, чтобы не было циклов
     from core.candles import fetch_candles
 
     quote = BYBIT_QUOTE_MAP.get(base_currency.upper(), "USDT")
@@ -107,9 +106,11 @@ def build_w_forms(
         symbol = f"{ticker.upper()}{quote}"
         try:
             df = fetch_candles(symbol, interval, days_back)
-            result[ticker] = detect_w_pattern(df) if df is not None and not df.empty else "рейндж"
+            if df is not None and not df.empty:
+                result[ticker] = detect_w_pattern(df)
+            else:
+                result[ticker] = "рейндж"
         except Exception:
-            # Одна проблемная монета не должна ронять приложение
             result[ticker] = "рейндж"
 
     return result
