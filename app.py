@@ -21,6 +21,28 @@ G = S["global"]
 
 
 # ============================================================
+# Форматирование цены как на CMC:
+#   >= 1     → $16,444.63 (2 знака, запятая для тысяч)
+#   0.01..1  → $0.8449   (4 знака)
+#   < 0.01   → $0.00000927 (до 8 знаков)
+# ============================================================
+def fmt_price_cmc(value) -> str:
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return "—"
+    if v <= 0:
+        return "—"
+    if v >= 1:
+        return f"${v:,.2f}"
+    if v >= 0.01:
+        return f"${v:.4f}"
+    # мелкие цены — до 8 знаков, без тысяч
+    s = f"{v:.8f}".rstrip("0").rstrip(".")
+    return f"${s}"
+
+
+# ============================================================
 # Парсер «W формация.xlsx»
 # ============================================================
 def parse_w_file(xls: pd.ExcelFile) -> dict:
@@ -252,7 +274,6 @@ with tab_rating:
         if df_ranked.empty:
             st.warning("Рейтинг пуст: RANK отсутствует в данных CMC.")
         else:
-            # Сортировка: сумма ↓, ранг ↑
             sort_cols = ["total_score"]
             sort_asc = [False]
             if "RANK" in df_ranked.columns:
@@ -260,12 +281,10 @@ with tab_rating:
                 sort_asc.append(True)
             df_ranked = df_ranked.sort_values(by=sort_cols, ascending=sort_asc)
 
-            # W-формация как текст
             df_ranked["w_form"] = df_ranked["SECID"].map(
                 lambda t: _w_forms.get(str(t).upper(), "—")
             )
 
-            # Колонки для отображения
             show_cols = {
                 "RANK": "№",
                 "SECID": "Тикер",
@@ -282,16 +301,14 @@ with tab_rating:
             df_show = df_show.reset_index(drop=True)
             df_show.index = df_show.index + 1
 
-            # Форматирование
+            # Форматирование цен как на CMC
             for col in ("Рыночная цена", "Цена на экстремуме"):
                 if col in df_show.columns:
-                    df_show[col] = df_show[col].map(
-                        lambda v: f"{float(v):,.4f}" if pd.notna(v) and v else "—"
-                    )
+                    df_show[col] = df_show[col].map(fmt_price_cmc)
+
             if "Сила актива, %" in df_show.columns:
                 df_show["Сила актива, %"] = df_show["Сила актива, %"].round(2)
 
-            # Стилизация: strength зелёный / красный
             def _color_strength(val):
                 try:
                     v = float(val)
@@ -306,7 +323,6 @@ with tab_rating:
             try:
                 styled = df_show.style.map(_color_strength, subset=["Сила актива, %"])
             except AttributeError:
-                # pandas < 2.1
                 styled = df_show.style.applymap(_color_strength, subset=["Сила актива, %"])
 
             st.dataframe(styled, use_container_width=True, height=600)
