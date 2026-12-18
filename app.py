@@ -299,13 +299,9 @@ with tab_rating:
         if df_ranked.empty:
             st.warning("Рейтинг пуст: RANK отсутствует в данных CMC.")
         else:
-            sort_cols = ["total_score"]
-            sort_asc = [False]
-            if "_rank_num" in df_ranked.columns:
-                sort_cols.append("_rank_num")
-                sort_asc.append(True)
-            df_ranked = df_ranked.sort_values(by=sort_cols, ascending=sort_asc)
-
+            # --------------------------------------------------------
+            # Подготовка W-формации для фильтра и отображения
+            # --------------------------------------------------------
             def _w_label(ticker: str) -> str:
                 t = str(ticker).upper()
                 if _w_source == "файл" and w_file is not None:
@@ -314,57 +310,180 @@ with tab_rating:
 
             df_ranked["w_form"] = df_ranked["SECID"].map(_w_label)
 
-            show_cols = {
-                "RANK": "№",
-                "SECID": "Тикер",
-                "SHORTNAME": "Название",
-                "PRICE": "Рыночная цена",
-                "EXT_PRICE": "Цена на экстремуме",
-                "strength": "Сила актива, %",
-                "w_form": "W формация",
-                "total_score": "Сумма баллов",
-            }
-            avail = {k: v for k, v in show_cols.items() if k in df_ranked.columns}
-            df_show = df_ranked[list(avail.keys())].copy()
-            df_show.columns = list(avail.values())
+            # --------------------------------------------------------
+            # ФИЛЬТРЫ
+            # --------------------------------------------------------
+            with st.container(border=True):
+                st.markdown("**Фильтры**")
 
-            for col in ("Рыночная цена", "Цена на экстремуме"):
-                if col in df_show.columns:
-                    df_show[col] = df_show[col].map(fmt_price_ru)
+                f_col1, f_col2, f_col3 = st.columns([1.3, 1.5, 1.2])
 
-            if "Сила актива, %" in df_show.columns:
-                _strength_numeric = df_show["Сила актива, %"].astype(float)
-                df_show["Сила актива, %"] = df_show["Сила актива, %"].map(fmt_pct_ru)
+                with f_col1:
+                    search_q = st.text_input(
+                        "Поиск по имени / тикеру",
+                        value="",
+                        key="flt_search",
+                        placeholder="Например: BTC, Ethereum…",
+                    )
+
+                with f_col2:
+                    score_min, score_max = st.slider(
+                        "Сумма баллов",
+                        min_value=0,
+                        max_value=300,
+                        value=(0, 300),
+                        step=1,
+                        key="flt_score",
+                    )
+
+                with f_col3:
+                    w_options = sorted(df_ranked["w_form"].dropna().unique().tolist())
+                    w_selected = st.multiselect(
+                        "W формация",
+                        options=w_options,
+                        default=[],
+                        key="flt_w",
+                        placeholder="Все",
+                    )
+
+                f_col4, f_col5, f_col6 = st.columns([1, 1, 1.6])
+
+                with f_col4:
+                    price_min = st.number_input(
+                        "Цена от ($)",
+                        min_value=0.0,
+                        value=0.0,
+                        step=0.01,
+                        format="%.8f",
+                        key="flt_price_min",
+                        help="0 — без нижней границы",
+                    )
+
+                with f_col5:
+                    price_max = st.number_input(
+                        "Цена до ($)",
+                        min_value=0.0,
+                        value=0.0,
+                        step=0.01,
+                        format="%.8f",
+                        key="flt_price_max",
+                        help="0 — без верхней границы",
+                    )
+
+                with f_col6:
+                    strength_mode = st.selectbox(
+                        "Сила актива",
+                        options=[
+                            "Все",
+                            "Только с данными",
+                            "Только сильные (> 0%)",
+                            "Только слабые (< 0%)",
+                        ],
+                        index=0,
+                        key="flt_strength",
+                    )
+
+            # Применяем фильтры к df_ranked (числовые колонки ещё на месте)
+            df_f = df_ranked.copy()
+
+            # 1) Поиск по имени/тикеру
+            if search_q.strip():
+                q = search_q.strip().lower()
+                mask_q = (
+                    df_f["SECID"].astype(str).str.lower().str.contains(q, na=False)
+                    | df_f["SHORTNAME"].astype(str).str.lower().str.contains(q, na=False)
+                )
+                df_f = df_f[mask_q]
+
+            # 2) По баллам
+            df_f = df_f[df_f["total_score"].between(score_min, score_max, inclusive="both")]
+
+            # 3) По W-формации
+            if w_selected:
+                df_f = df_f[df_f["w_form"].isin(w_selected)]
+
+            # 4) По цене
+            price_series = pd.to_numeric(df_f["PRICE"], errors="coerce").fillna(0.0)
+            if price_min > 0:
+                df_f = df_f[price_series >= price_min]
+                price_series = pd.to_numeric(df_f["PRICE"], errors="coerce").fillna(0.0)
+            if price_max > 0:
+                df_f = df_f[price_series <= price_max]
+
+            # 5) По силе актива
+            if strength_mode == "Только с данными":
+                ext_s = pd.to_numeric(df_f["EXT_PRICE"], errors="coerce").fillna(0.0)
+                prc_s = pd.to_numeric(df_f["PRICE"], errors="coerce").fillna(0.0)
+                df_f = df_f[(ext_s > 0) & (prc_s > 0)]
+            elif strength_mode == "Только сильные (> 0%)":
+                ext_s = pd.to_numeric(df_f["EXT_PRICE"], errors="coerce").fillna(0.0)
+                df_f = df_f[(ext_s > 0) & (df_f["strength"] > 0)]
+            elif strength_mode == "Только слабые (< 0%)":
+                ext_s = pd.to_numeric(df_f["EXT_PRICE"], errors="coerce").fillna(0.0)
+                df_f = df_f[(ext_s > 0) & (df_f["strength"] < 0)]
+
+            # Сортировка после фильтрации
+            sort_cols = ["total_score"]
+            sort_asc = [False]
+            if "_rank_num" in df_f.columns:
+                sort_cols.append("_rank_num")
+                sort_asc.append(True)
+            df_f = df_f.sort_values(by=sort_cols, ascending=sort_asc).reset_index(drop=True)
+
+            st.caption(f"Показано: **{len(df_f)}** из **{len(df_ranked)}** монет")
+
+            if df_f.empty:
+                st.info("По заданным фильтрам ничего не найдено. Попробуйте смягчить условия.")
             else:
-                _strength_numeric = None
+                show_cols = {
+                    "RANK": "№",
+                    "SECID": "Тикер",
+                    "SHORTNAME": "Название",
+                    "PRICE": "Рыночная цена",
+                    "EXT_PRICE": "Цена на экстремуме",
+                    "strength": "Сила актива, %",
+                    "w_form": "W формация",
+                    "total_score": "Сумма баллов",
+                }
+                avail = {k: v for k, v in show_cols.items() if k in df_f.columns}
+                df_show = df_f[list(avail.keys())].copy()
+                df_show.columns = list(avail.values())
 
-            def _color_strength_row(row):
-                styles = [""] * len(row)
-                if "Сила актива, %" in row.index and _strength_numeric is not None:
-                    idx = row.name
-                    try:
-                        v = float(_strength_numeric.loc[idx])
-                    except Exception:
-                        v = 0.0
-                    col_pos = list(row.index).index("Сила актива, %")
-                    if v > 0:
-                        styles[col_pos] = "background-color: #16a34a; color: white;"
-                    elif v < 0:
-                        styles[col_pos] = "background-color: #dc2626; color: white;"
-                return styles
+                # Сохраняем числовые значения силы для раскраски (индекс совпадает с df_show)
+                strength_vals = df_f["strength"].astype(float).copy()
 
-            try:
-                styled = df_show.style.apply(_color_strength_row, axis=1)
-            except Exception:
-                styled = df_show
+                # Форматируем цены и проценты
+                for col in ("Рыночная цена", "Цена на экстремуме"):
+                    if col in df_show.columns:
+                        df_show[col] = df_show[col].map(fmt_price_ru)
 
-            st.dataframe(styled, width="stretch", height=700, hide_index=True)
+                if "Сила актива, %" in df_show.columns:
+                    df_show["Сила актива, %"] = df_show["Сила актива, %"].map(fmt_pct_ru)
 
-            st.caption(
-                "Баллы: Ранг (rank 1 = 100, rank 2 = 99, …) + "
-                "W (вверх=100, рейндж=50, вниз=0) + "
-                "Сила (>0 = 100, <0 = 0). Максимум 300."
-            )
+                def _paint_strength(col_series: pd.Series) -> list[str]:
+                    styles = []
+                    for idx in col_series.index:
+                        v = float(strength_vals.loc[idx]) if idx in strength_vals.index else 0.0
+                        if v > 0:
+                            styles.append("background-color: #16a34a; color: white;")
+                        elif v < 0:
+                            styles.append("background-color: #dc2626; color: white;")
+                        else:
+                            styles.append("")
+                    return styles
+
+                try:
+                    styled = df_show.style.apply(_paint_strength, subset=["Сила актива, %"])
+                except Exception:
+                    styled = df_show
+
+                st.dataframe(styled, width="stretch", height=700, hide_index=True)
+
+                st.caption(
+                    "Баллы: Ранг (rank 1 = 100, rank 2 = 99, …) + "
+                    "W (вверх=100, рейндж=50, вниз=0) + "
+                    "Сила (>0 = 100, <0 = 0). Максимум 300."
+                )
 
 
 with tab_calc:
