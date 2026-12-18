@@ -3,9 +3,11 @@
 CoinMarketCap:
   - текущие цены/date_added → Pro API (если CMC_API_KEY) → data-api
   - исторический снимок:
-      * только реальные исторические источники (без listing?date — он отдаёт текущие!)
-      * валидация: если BTC/ETH ≈ текущим и дата не «сегодня±30дн.» — источник отбраковывается
-  - подробный лог доступен через get_cmc_debug_log()
+      * listings/historical (основной, пагинация start=1,101,...)
+      * Pro API (если дата в пределах тарифа)
+      * HTML ru/en (fallback, 20 монет)
+      * валидация: BTC/ETH vs текущие цены (отбраковка источников с текущими ценами)
+  - подробный лог через get_cmc_debug_log()
 """
 
 from __future__ import annotations
@@ -49,8 +51,8 @@ def get_cmc_debug_log() -> list[str]:
 def _dbg(msg: str) -> None:
     line = f"[CMC_DEBUG] {msg}"
     _DEBUG_LOG.append(msg)
-    if len(_DEBUG_LOG) > 400:
-        del _DEBUG_LOG[:-400]
+    if len(_DEBUG_LOG) > 500:
+        del _DEBUG_LOG[:-500]
     print(line, flush=True)
     log.warning(line)
 
@@ -92,6 +94,16 @@ def _get_cmc_api_key() -> str:
         return ""
 
 
+def _safe_float(x) -> float | None:
+    if x is None:
+        return None
+    try:
+        s = str(x).strip().replace(",", "").replace("\u00a0", "")
+        return float(s)
+    except (TypeError, ValueError):
+        return None
+
+
 def _is_recent_date(date_iso: str, days: int = 30) -> bool:
     try:
         dt = _dt.datetime.strptime(date_iso[:10], "%Y-%m-%d")
@@ -100,7 +112,9 @@ def _is_recent_date(date_iso: str, days: int = 30) -> bool:
         return False
 
 
-def _validate_historical_rows(rows: list[dict], current_prices: dict, date_iso: str, label: str) -> bool:
+def _validate_historical_rows(
+    rows: list[dict], current_prices: dict, date_iso: str, label: str
+) -> bool:
     """Отбраковывает источники, вернувшие текущие цены вместо исторических."""
     if not rows:
         return False
@@ -108,7 +122,7 @@ def _validate_historical_rows(rows: list[dict], current_prices: dict, date_iso: 
         _dbg(f"{label}: дата {date_iso} свежая (<30дн.) — валидация пропущена")
         return True
     if not current_prices:
-        _dbg(f"{label}: нет current_prices для валидации — принимаю как есть")
+        _dbg(f"{label}: нет current_prices — принимаю как есть")
         return True
 
     for ref in ("BTC", "ETH"):
@@ -122,8 +136,8 @@ def _validate_historical_rows(rows: list[dict], current_prices: dict, date_iso: 
         diff_pct = abs(hist_price - curr_price) / curr_price * 100.0
         if diff_pct < 5.0:
             _dbg(
-                f"{label}: ОТКЛОНЁН — {ref} hist={hist_price:.4f} ≈ current={curr_price:.4f} "
-                f"(diff {diff_pct:.1f}%, это текущие цены, не исторические)"
+                f"{label}: ОТКЛОНЁН — {ref} hist={hist_price:.4f} ≈ "
+                f"current={curr_price:.4f} (diff {diff_pct:.1f}%, это текущие цены)"
             )
             return False
     _dbg(f"{label}: валидация пройдена (BTC/ETH отличаются от текущих)")
@@ -387,8 +401,93 @@ def fetch_cmc_current_snapshot(convert: str = "USD", max_coins: int = 5000) -> p
 
 
 # ============================================================
-# ИСТОРИЧЕСКИЙ СНИМОК
+# ИСТОРИЧЕСКИЙ СНИМОК — УСТОЙЧИВЫЙ ПАРСЕР
 # ============================================================
+def _extract_price_from_coin(c: dict, convert_id: int = 2781) -> float | None:
+    """
+    Устойчиво извлекает цену из объекта монеты CMC.
+    Поддерживает:
+      - quotes / quote как list или dict
+      - ключи USD/USDT/2781 в любом регистре
+      - convertId как int или str
+      - fallback: любой price внутри quotes/quote
+      - fallback: price / priceUSD / price_usd
+      - fallback: рекурсивный поиск price до глубины 3
+    """
+    cid_str = str(convert_id)
+
+    for qkey in ("quotes", "quote"):
+        qobj = c.get(qkey)
+        if qobj is None:
+            continue
+
+        if isinstance(qobj, list):
+            # 1) точное совпадение
+            for q in qobj:
+                if not isinstance(q, dict):
+                    continue
+                q_cid = q.get("convertId")
+                q_name = str(q.get("name", "") or q.get("symbol", "")).upper()
+                if (q_cid is not None and str(q_cid) == cid_str) or q_name in ("USD", "USDT"):
+                    p = _safe_float(q.get("price"))
+                    if p is not None:
+                        return p
+            # 2) любой price
+            for q in qobj:
+                if isinstance(q, dict):
+                    p = _safe_float(q.get("price"))
+                    if p is not None:
+                        return p
+
+        elif isinstance(qobj, dict):
+            # 1) ключ совпадает
+            for k, v in qobj.items():
+                ku = str(k).upper()
+                if ku in ("USD", "USDT", cid_str.upper()):
+                    if isinstance(v, dict):
+                        p = _safe_float(v.get("price"))
+                        if p is not None:
+                            return p
+                    else:
+                        p = _safe_float(v)
+                        if p is not None:
+                            return p
+            # 2) любое значение с price
+            for k, v in qobj.items():
+                if isinstance(v, dict):
+                    p = _safe_float(v.get("price"))
+                    if p is not None:
+                        return p
+
+    # прямые поля
+    for f in ("price", "priceUSD", "price_usd", "priceUsd"):
+        p = _safe_float(c.get(f))
+        if p is not None:
+            return p
+
+    # рекурсивный поиск price
+    def _find_price(obj, depth=0):
+        if depth > 3:
+            return None
+        if isinstance(obj, dict):
+            if "price" in obj:
+                p = _safe_float(obj.get("price"))
+                if p is not None:
+                    return p
+            for v in obj.values():
+                p = _find_price(v, depth + 1)
+                if p is not None:
+                    return p
+        elif isinstance(obj, list):
+            for it in obj:
+                p = _find_price(it, depth + 1)
+                if p is not None:
+                    return p
+        return None
+
+    return _find_price(c)
+
+
 def _parse_historical_universal(payload: Any, convert_id: int = 2781) -> list[dict]:
     """Универсальный парсер: list / {data: [...]} / {data: {cryptoCurrencyList: [...]}}."""
     data = None
@@ -408,28 +507,13 @@ def _parse_historical_universal(payload: Any, convert_id: int = 2781) -> list[di
 
     rows = []
     for c in data:
+        if not isinstance(c, dict):
+            continue
         symbol = str(c.get("symbol", "")).upper().strip()
         if not symbol:
             continue
 
-        price = None
-        quotes = c.get("quotes") or c.get("quote")
-        if isinstance(quotes, list):
-            for q in quotes:
-                if (
-                    q.get("convertId") == convert_id
-                    or str(q.get("name", "")).upper() in ("USD", "USDT")
-                ):
-                    price = q.get("price")
-                    if price is not None:
-                        break
-        elif isinstance(quotes, dict):
-            for k in ("USD", "USDT"):
-                q = quotes.get(k)
-                if isinstance(q, dict) and q.get("price") is not None:
-                    price = q.get("price")
-                    break
-
+        price = _extract_price_from_coin(c, convert_id=convert_id)
         if price is None:
             continue
 
@@ -457,6 +541,31 @@ def _parse_historical_universal(payload: Any, convert_id: int = 2781) -> list[di
         except (TypeError, ValueError):
             continue
     return rows
+
+
+def _describe_payload_structure(payload: Any) -> str:
+    """Краткое описание структуры ответа для отладки."""
+    try:
+        if isinstance(payload, dict):
+            d = payload.get("data")
+            if isinstance(d, list) and d:
+                first = d[0]
+                if isinstance(first, dict):
+                    return (
+                        f"data[0] keys={list(first.keys())[:20]}, "
+                        f"quotes={str(first.get('quotes') or first.get('quote'))[:150]}"
+                    )
+            return f"payload keys={list(payload.keys())[:20]}"
+        if isinstance(payload, list) and payload:
+            first = payload[0]
+            if isinstance(first, dict):
+                return (
+                    f"list[0] keys={list(first.keys())[:20]}, "
+                    f"quotes={str(first.get('quotes') or first.get('quote'))[:150]}"
+                )
+    except Exception as e:
+        return f"describe error: {e}"
+    return "unknown structure"
 
 
 def _fetch_paginated_variant(
@@ -506,6 +615,8 @@ def _fetch_paginated_variant(
         if it == 0:
             keys = list(payload.keys()) if isinstance(payload, dict) else type(payload).__name__
             _dbg(f"{label} start=1 HTTP 200, len={len(text)}, parsed={len(rows)}, keys={keys}")
+            if not rows:
+                _dbg(f"{label} structure: {_describe_payload_structure(payload)}")
         else:
             _dbg(f"{label} start={start} HTTP 200, parsed={len(rows)}")
 
@@ -560,20 +671,7 @@ def _rows_from_generic(coins: list[dict], convert: str = "USD") -> list[dict]:
         symbol = str(c.get("symbol", "")).upper().strip()
         if not symbol:
             continue
-        price = None
-        q = c.get("quote")
-        if isinstance(q, dict):
-            for k in (convert_u, "USD", "USDT"):
-                if k in q and isinstance(q[k], dict):
-                    price = q[k].get("price")
-                    if price is not None:
-                        break
-        if price is None and isinstance(c.get("quotes"), list):
-            for qq in c["quotes"]:
-                if str(qq.get("name", "")).upper() in (convert_u, "USD") or qq.get("convertId") == 2781:
-                    price = qq.get("price")
-                    if price is not None:
-                        break
+        price = _extract_price_from_coin(c, convert_id=2781)
         if price is None:
             continue
         rank_raw = c.get("cmcRank") or c.get("cmc_rank") or c.get("rank")
@@ -730,10 +828,6 @@ def _parse_html_table(html: str) -> list[dict]:
 def _fetch_historical_all_sources(
     date_iso: str, current_prices: dict | None = None, max_coins: int = 1000
 ) -> list[dict]:
-    """
-    Перебирает ТОЛЬКО реальные исторические источники (listing?date убран — он отдаёт текущие).
-    Каждый источник проходит валидацию по BTC/ETH vs текущие цены.
-    """
     current_prices = current_prices or {}
     date_compact = date_iso.replace("-", "")
     sources: list[tuple[str, list[dict]]] = []
@@ -746,7 +840,7 @@ def _fetch_historical_all_sources(
         else:
             _dbg(f"{name}: пропущен после валидации (всего {len(rows)} монет)")
 
-    # 1) data-api/v3/listings/historical — исторический эндпоинт
+    # 1) listings/historical — основной источник
     for label, params in [
         ("listings/historical?convertId=2781", {"date": date_iso, "convertId": 2781}),
         ("listings/historical?convert=USD", {"date": date_iso, "convert": "USD"}),
@@ -754,7 +848,7 @@ def _fetch_historical_all_sources(
         rows = _fetch_paginated_variant(label, CMC_HIST_LISTINGS_URL, params, max_coins)
         _try_add(label, rows)
 
-    # 2) web-api v1 — legacy (часто даёт 5000 монет)
+    # 2) web-api v1 legacy
     try:
         r = _session.get(
             CMC_HIST_V1_URL,
@@ -778,7 +872,7 @@ def _fetch_historical_all_sources(
     except Exception as e:
         _dbg(f"web-api v1 EXCEPTION: {e}")
 
-    # 3) Pro API historical
+    # 3) Pro API historical (если в пределах тарифа)
     api_key = _get_cmc_api_key()
     if api_key:
         try:
@@ -802,7 +896,7 @@ def _fetch_historical_all_sources(
         except Exception as e:
             _dbg(f"Pro hist EXCEPTION: {e}")
 
-    # 4) HTML fallback (ru, потом en)
+    # 4) HTML fallback (ru, en)
     for label, tpl in [("html-ru", CMC_HIST_HTML_RU), ("html-en", CMC_HIST_HTML_EN)]:
         url = tpl.format(date_compact=date_compact)
         try:
@@ -866,9 +960,14 @@ def fetch_cmc_historical_snapshot(
     convert_param = _cmc_convert(convert)
     cols = ["SECID", "PRICE", "SHORTNAME", "CMC_ID", "RANK", "LOGO", "SLUG"]
 
-    _dbg(f"fetch_cmc_historical_snapshot(date={date_iso}, convert={convert}->{convert_param}, max_coins={max_coins}, current_prices={current_prices})")
+    _dbg(
+        f"fetch_cmc_historical_snapshot(date={date_iso}, convert={convert}->{convert_param}, "
+        f"max_coins={max_coins}, current_prices={current_prices})"
+    )
 
-    rows = _fetch_historical_all_sources(date_iso, current_prices=current_prices, max_coins=max_coins)
+    rows = _fetch_historical_all_sources(
+        date_iso, current_prices=current_prices, max_coins=max_coins
+    )
 
     if not rows:
         return pd.DataFrame(columns=cols)
