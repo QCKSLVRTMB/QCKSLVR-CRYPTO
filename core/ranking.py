@@ -1,7 +1,8 @@
 from __future__ import annotations
+
 import pandas as pd
-from core import state
-from core.cmc_historical import get_extreme_price
+
+from core.cmc_historical import fetch_cmc_historical_snapshot
 from core.config import DEFAULT_W_FORMATIONS
 
 
@@ -17,33 +18,29 @@ def calc_ranking(
 
     # 1. W-форма
     w_forms = state_w_forms or DEFAULT_W_FORMATIONS
-    w_scores = {"вверх": 100, "рейндж": 50, "вниз": 0}
+    w_scores = {"вверх": 100, "рейдж": 50, "рейндж": 50, "вниз": 0}
     df["w_form"] = df["SECID"].map(w_forms).fillna("-").astype(str).str.lower().str.strip()
     df["score_w"] = df["w_form"].map(w_scores).fillna(0)
 
     # 2. Сила vs BTC
     btc_chg = (btc_curr / btc_ext - 1) if btc_ext > 0 else 0.0
 
-    def rel_strength(row):
-        symbol = row["SECID"]
-        # Берем цену из исторического снимка CMC
-        ext_price = get_extreme_price(symbol, extreme_date)
-        
-        curr_price = row["PRICE"]
-        if curr_price > 0 and ext_price > 0:
-            stock_chg = (curr_price / ext_price - 1)
-            return (stock_chg - btc_chg) * 100
-        return 0.0
+    # Один раз тянем снимок и мапим на все строки (векторизация вместо apply)
+    snapshot = fetch_cmc_historical_snapshot(extreme_date)
+    ext_prices = df["SECID"].astype(str).str.upper().map(lambda s: snapshot.get(s, 0.0))
+    ext_prices = pd.to_numeric(ext_prices, errors="coerce").fillna(0.0)
 
-    df["rel_strength"] = df.apply(rel_strength, axis=1)
+    curr_prices = pd.to_numeric(df["PRICE"], errors="coerce").fillna(0.0)
+
+    valid = (curr_prices > 0) & (ext_prices > 0)
+    stock_chg = pd.Series(0.0, index=df.index)
+    stock_chg[valid] = (curr_prices[valid] / ext_prices[valid] - 1)
+    df["rel_strength"] = ((stock_chg - btc_chg) * 100).where(valid, 0.0)
 
     # Шкала силы: >0 → 100, -5%..0 → 50, <-5% → 0
-    def score_strength(v):
-        if v > 0:   return 100
-        if v >= -5: return 50
-        return 0
-
-    df["score_strength"] = df["rel_strength"].apply(score_strength)
+    df["score_strength"] = df["rel_strength"].apply(
+        lambda v: 100 if v > 0 else (50 if v >= -5 else 0)
+    )
 
     # Итог
     df["total_score"] = df["score_w"] + df["score_strength"]
