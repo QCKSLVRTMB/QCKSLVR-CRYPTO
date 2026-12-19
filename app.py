@@ -20,6 +20,98 @@ from ui.theme import inject_css
 st.set_page_config(page_title=APP_TITLE, layout="wide", initial_sidebar_state="expanded")
 inject_css()
 
+# ============================================================
+# Боковая панель: закрепление на десктопе + видимая кнопка на мобильных
+# ============================================================
+st.markdown(
+    """
+<style>
+/* ─── Десктоп: панель нельзя свернуть, кнопка сворачивания скрыта ─── */
+@media (min-width: 768px) {
+    [data-testid="stSidebarCollapseButton"],
+    [data-testid="stSidebar"] button[kind="header"],
+    [data-testid="stSidebar"] [data-testid="baseButton-headerNoPadding"] {
+        display: none !important;
+    }
+
+    /* Принудительно держим панель открытой, даже если состояние сбросилось */
+    section[data-testid="stSidebar"],
+    [data-testid="stSidebar"] {
+        transform: none !important;
+        visibility: visible !important;
+        display: block !important;
+        left: 0 !important;
+        min-width: 320px !important;
+    }
+
+    /* Скрываем кнопку разворота на десктопе (он и так закреплён) */
+    [data-testid="collapsedControl"],
+    [data-testid="stExpandSidebarButton"] {
+        display: none !important;
+    }
+}
+
+/* ─── Мобильные: кнопка разворота всегда видна и кликабельна ─── */
+@media (max-width: 767px) {
+    [data-testid="collapsedControl"],
+    [data-testid="stExpandSidebarButton"] {
+        display: flex !important;
+        visibility: visible !important;
+        opacity: 1 !important;
+        pointer-events: auto !important;
+        position: fixed !important;
+        top: 12px !important;
+        left: 12px !important;
+        z-index: 999999 !important;
+        background-color: #1976D2 !important;
+        color: #ffffff !important;
+        border-radius: 12px !important;
+        width: 44px !important;
+        height: 44px !important;
+        min-width: 44px !important;
+        min-height: 44px !important;
+        align-items: center !important;
+        justify-content: center !important;
+        box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35) !important;
+        border: 1px solid rgba(255, 255, 255, 0.25) !important;
+    }
+
+    [data-testid="collapsedControl"] svg,
+    [data-testid="stExpandSidebarButton"] svg {
+        fill: #ffffff !important;
+        color: #ffffff !important;
+        width: 22px !important;
+        height: 22px !important;
+    }
+
+    /* Кнопка закрытия внутри открытой панели на мобильном */
+    [data-testid="stSidebarCollapseButton"] {
+        display: flex !important;
+        align-items: center !important;
+        justify-content: center !important;
+        min-width: 40px !important;
+        min-height: 40px !important;
+        background-color: rgba(255, 255, 255, 0.10) !important;
+        border-radius: 8px !important;
+    }
+
+    /* Ширина мобильной панели, чтобы не перекрывала весь экран */
+    section[data-testid="stSidebar"],
+    [data-testid="stSidebar"] {
+        width: 85vw !important;
+        max-width: 340px !important;
+    }
+
+    /* Верхний отступ, чтобы кнопка не перекрывала контент */
+    .block-container {
+        padding-top: 3.5rem !important;
+    }
+}
+</style>
+""",
+    unsafe_allow_html=True,
+)
+
 S = state.get_state()
 G = S["global"]
 
@@ -198,7 +290,7 @@ def load_market_data(ext_date: str, currency: str, old_map_items: tuple) -> pd.D
     except ValueError:
         ext_date_iso = ext_date
 
-    # Собираем текущие BTC/ETH для валидации исторических источников
+    # Текущие BTC/ETH для валидации исторических источников
     current_prices: dict[str, float] = {}
     for ref in ("BTC", "ETH"):
         try:
