@@ -26,15 +26,12 @@ inject_css()
 st.markdown(
     """
 <style>
-/* ─── Десктоп: панель нельзя свернуть, кнопка сворачивания скрыта ─── */
 @media (min-width: 768px) {
     [data-testid="stSidebarCollapseButton"],
     [data-testid="stSidebar"] button[kind="header"],
     [data-testid="stSidebar"] [data-testid="baseButton-headerNoPadding"] {
         display: none !important;
     }
-
-    /* Принудительно держим панель открытой, даже если состояние сбросилось */
     section[data-testid="stSidebar"],
     [data-testid="stSidebar"] {
         transform: none !important;
@@ -43,15 +40,11 @@ st.markdown(
         left: 0 !important;
         min-width: 320px !important;
     }
-
-    /* Скрываем кнопку разворота на десктопе (он и так закреплён) */
     [data-testid="collapsedControl"],
     [data-testid="stExpandSidebarButton"] {
         display: none !important;
     }
 }
-
-/* ─── Мобильные: кнопка разворота всегда видна и кликабельна ─── */
 @media (max-width: 767px) {
     [data-testid="collapsedControl"],
     [data-testid="stExpandSidebarButton"] {
@@ -75,7 +68,6 @@ st.markdown(
         box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35) !important;
         border: 1px solid rgba(255, 255, 255, 0.25) !important;
     }
-
     [data-testid="collapsedControl"] svg,
     [data-testid="stExpandSidebarButton"] svg {
         fill: #ffffff !important;
@@ -83,8 +75,6 @@ st.markdown(
         width: 22px !important;
         height: 22px !important;
     }
-
-    /* Кнопка закрытия внутри открытой панели на мобильном */
     [data-testid="stSidebarCollapseButton"] {
         display: flex !important;
         align-items: center !important;
@@ -94,15 +84,11 @@ st.markdown(
         background-color: rgba(255, 255, 255, 0.10) !important;
         border-radius: 8px !important;
     }
-
-    /* Ширина мобильной панели, чтобы не перекрывала весь экран */
     section[data-testid="stSidebar"],
     [data-testid="stSidebar"] {
         width: 85vw !important;
         max-width: 340px !important;
     }
-
-    /* Верхний отступ, чтобы кнопка не перекрывала контент */
     .block-container {
         padding-top: 3.5rem !important;
     }
@@ -116,6 +102,109 @@ S = state.get_state()
 G = S["global"]
 
 _CURRENCY_SET = set(str(x).upper() for x in CURRENCIES) | {"USDT", "USD", "BTC", "ETH", "RUB"}
+
+
+# ============================================================
+# Категории CMC → значки
+# ============================================================
+# (label, keywords, icon)
+_CMC_BUCKETS: list[tuple[str, tuple[str, ...], str]] = [
+    ("L1 блокчейны", (
+        "layer-1", "l1", "layer-0", "blockchain", "smart-contracts-platform",
+        "pow", "pos", "mineable", "sha-256", "store-of-value", "state-channel",
+    ), "🔗"),
+    ("L2 / Масштабирование", (
+        "layer-2", "l2", "scaling", "rollup", "optimistic", "zk-rollup",
+        "zero-knowledge-rollup", "plasma",
+    ), "⚡"),
+    ("DeFi", (
+        "defi", "dex", "decentralized-exchange", "lending", "yield-farming",
+        "liquid-staking", "liquid-staking-tokens", "amm", "perpetuals",
+        "derivatives", "options", "insurance", "money-market", "yield",
+    ), "🏦"),
+    ("AI / DePIN", (
+        "ai", "artificial-intelligence", "depin", "machine-learning",
+        "big-data", "ai-agents", "gpu",
+    ), "🤖"),
+    ("Мемы", (
+        "memes", "meme", "dog-themed", "cat-themed", "frog-themed",
+        "elon-musk-inspired",
+    ), "🐸"),
+    ("Приватность", (
+        "privacy", "privacy-coins", "zero-knowledge", "zk", "mixer",
+    ), "🔒"),
+    ("Биржевые токены", (
+        "exchange-based-tokens", "centralized-exchange", "cex", "dex-token",
+        "decentralized-exchange-token",
+    ), "💱"),
+    ("RWA / Золото", (
+        "real-world-assets", "rwa", "tokenized-gold", "gold", "commodities",
+        "real-estate", "tokenized-real-estate", "treasury",
+    ), "🥇"),
+    ("Инфраструктура", (
+        "infrastructure", "oracle", "storage", "cloud", "data-availability",
+        "interoperability", "cross-chain", "bridge", "wallet", "identity",
+        "smart-contract-platform",
+    ), "🔧"),
+    ("Стейблкоины", (
+        "stablecoin", "usd-stablecoin", "asset-backed-stablecoin",
+        "algorithmic-stablecoin", "fiat-stablecoin",
+    ), "💵"),
+]
+_CMC_DEFAULT_ICON = "🧩"  # Прочее
+
+
+def _tag_to_icon(tag: str) -> str:
+    t = str(tag).strip().lower()
+    if not t:
+        return ""
+    for _label, keywords, icon in _CMC_BUCKETS:
+        for kw in keywords:
+            if kw in t:
+                return icon
+    return _CMC_DEFAULT_ICON
+
+
+def render_category_icons(raw, max_icons: int = 4) -> str:
+    """'layer-1, defi, memes' → '🔗🏦🐸' (до max_icons уникальных)."""
+    if raw is None:
+        return "—"
+    s = str(raw).strip()
+    if not s or s.lower() in ("nan", "none"):
+        return "—"
+    tags = [t.strip() for t in s.split(",") if t.strip()]
+    if not tags:
+        return "—"
+    icons: list[str] = []
+    seen: set[str] = set()
+    for tag in tags:
+        ic = _tag_to_icon(tag)
+        if ic and ic not in seen:
+            seen.add(ic)
+            icons.append(ic)
+        if len(icons) >= max_icons:
+            break
+    return "".join(icons) if icons else _CMC_DEFAULT_ICON
+
+
+def render_category_legend() -> None:
+    """Expander с расшифровкой значков."""
+    with st.expander("ℹ️ Легенда категорий CMC (значки)", expanded=False):
+        items = [(label, icon) for label, _kw, icon in _CMC_BUCKETS] + [("Прочее", _CMC_DEFAULT_ICON)]
+        cols = st.columns(2)
+        for i, (label, icon) in enumerate(items):
+            cols[i % 2].markdown(f"### {icon}  \n**{label}**")
+        st.caption(
+            "Значок определяется по тегам CMC (`tagNames`). "
+            "Если тег не распознан — используется 🧩. "
+            "В таблице показывается до 4 уникальных категорий на монету."
+        )
+
+
+def _categories_series(df: pd.DataFrame) -> pd.Series:
+    if "CATEGORIES" not in df.columns:
+        return pd.Series(["—"] * len(df), index=df.index)
+    return df["CATEGORIES"].fillna("").astype(str).map(render_category_icons)
 
 
 # ============================================================
@@ -290,7 +379,6 @@ def load_market_data(ext_date: str, currency: str, old_map_items: tuple) -> pd.D
     except ValueError:
         ext_date_iso = ext_date
 
-    # Текущие BTC/ETH для валидации исторических источников
     current_prices: dict[str, float] = {}
     for ref in ("BTC", "ETH"):
         try:
@@ -472,9 +560,13 @@ if _dbg_lines:
     with st.expander(f"🔍 Отладка CMC ({len(_dbg_lines)} строк)", expanded=_no_ext):
         st.code("\n".join(_dbg_lines[-80:]), language="text")
 
+# Легенда значков категорий CMC
+render_category_legend()
+
 _COL_CONFIG = {
     "Лого": st.column_config.ImageColumn("Лого", width="small"),
     "Тикер": st.column_config.LinkColumn("Тикер", display_text=r"tick=([^&]+)"),
+    "Категории CMC": st.column_config.TextColumn("Категории CMC", width="small"),
     "Сумма баллов": st.column_config.NumberColumn("Сумма баллов", format="%d"),
     "№": st.column_config.NumberColumn("№", format="%d"),
 }
@@ -508,8 +600,7 @@ with tab_market:
                  if "RANK" in df_m.columns else 0,
             "Тикер": df_m["TICKER_URL"],
             "Название": df_m["SHORTNAME"].fillna(""),
-            "Категории CMC": df_m["CATEGORIES"].fillna("—")
-                             if "CATEGORIES" in df_m.columns else "—",
+            "Категории CMC": _categories_series(df_m),
             "Дата размещения": df_m["DATE_ADDED"].map(fmt_date_ru)
                                if "DATE_ADDED" in df_m.columns else "—",
             "Рыночная цена": df_m["PRICE"].map(lambda v: fmt_price_ru(v, currency)),
@@ -669,8 +760,7 @@ with tab_rating:
                     "№": pd.to_numeric(df_f["RANK"], errors="coerce").fillna(0).astype(int),
                     "Тикер": df_f["TICKER_URL"],
                     "Название": df_f["SHORTNAME"].fillna(""),
-                    "Категории CMC": df_f["CATEGORIES"].fillna("—")
-                                     if "CATEGORIES" in df_f.columns else "—",
+                    "Категории CMC": _categories_series(df_f),
                     "Дата размещения": df_f["DATE_ADDED"].map(fmt_date_ru),
                     "Рыночная цена": df_f["PRICE"].map(lambda v: fmt_price_ru(v, currency)),
                     "Цена на экстремуме": df_f["EXT_PRICE"].map(lambda v: fmt_price_ru(v, currency)),
@@ -714,8 +804,7 @@ with tab_calc:
                  if "RANK" in df_ref.columns else 0,
             "Тикер": df_ref["TICKER_URL"],
             "Название": df_ref["SHORTNAME"].fillna(""),
-            "Категории CMC": df_ref["CATEGORIES"].fillna("—")
-                             if "CATEGORIES" in df_ref.columns else "—",
+            "Категории CMC": _categories_series(df_ref),
             "Дата размещения": df_ref["DATE_ADDED"].map(fmt_date_ru)
                                if "DATE_ADDED" in df_ref.columns else "—",
             "Рыночная цена": df_ref["PRICE"].map(lambda v: fmt_price_ru(v, currency)),
