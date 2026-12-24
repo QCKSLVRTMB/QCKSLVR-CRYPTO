@@ -107,7 +107,6 @@ _CURRENCY_SET = set(str(x).upper() for x in CURRENCIES) | {"USDT", "USD", "BTC",
 # ============================================================
 # Категории CMC → значки
 # ============================================================
-# (label, keywords, icon)
 _CMC_BUCKETS: list[tuple[str, tuple[str, ...], str]] = [
     ("L1 блокчейны", (
         "layer-1", "l1", "layer-0", "blockchain", "smart-contracts-platform",
@@ -151,7 +150,7 @@ _CMC_BUCKETS: list[tuple[str, tuple[str, ...], str]] = [
         "algorithmic-stablecoin", "fiat-stablecoin",
     ), "💵"),
 ]
-_CMC_DEFAULT_ICON = "🧩"  # Прочее
+_CMC_DEFAULT_ICON = "🧩"
 
 
 def _tag_to_icon(tag: str) -> str:
@@ -438,6 +437,35 @@ def _sync_extreme() -> None:
 
 
 # ============================================================
+# Кастомная сортировка «Сила актива» (градусник)
+# ============================================================
+def _sort_by_strength(df_in: pd.DataFrame) -> pd.DataFrame:
+    """
+    Кастомная сортировка «градусник» для колонки «Сила актива»:
+      1) +большее → +меньшее (по убыванию)
+      2) 0 (BTC, якорь)
+      3) −минимальный → −больший (по убыванию, т.е. от -0.01 к -200)
+      4) NaN / нет данных — в хвосте
+    """
+    df = df_in.copy()
+    s = df["strength"]
+
+    # Группа: 1 = плюс, 2 = ноль (BTC), 3 = минус, 4 = нет данных
+    group = pd.Series(4, index=df.index, dtype=int)
+    group[s > 0] = 1
+    group[s == 0] = 2
+    group[s < 0] = 3
+
+    # Внутри группы: обычное убывание значения
+    order = s.fillna(-float("inf"))
+
+    df["_sg"] = group
+    df["_so"] = order
+    df = df.sort_values(["_sg", "_so"], ascending=[True, False]).reset_index(drop=True)
+    return df.drop(columns=["_sg", "_so"])
+
+
+# ============================================================
 # Сайдбар
 # ============================================================
 with st.sidebar:
@@ -620,7 +648,19 @@ with tab_rating:
     if df_stocks.empty:
         st.warning("Нет данных для рейтинга.")
     else:
-        df_ranked = calc_ranking(df_stocks, _w_forms, G["extreme_date"], top_n=1000)
+        # Якорь BTC: берём из строк BTC в df_stocks
+        btc_rows = df_stocks[df_stocks["SECID"].str.upper() == "BTC"]
+        btc_ext = float(btc_rows["EXT_PRICE"].iloc[0]) if "EXT_PRICE" in btc_rows.columns and not btc_rows.empty else 0.0
+        btc_curr = float(btc_rows["PRICE"].iloc[0]) if not btc_rows.empty else 0.0
+
+        df_ranked = calc_ranking(
+            df_stocks,
+            w_forms=_w_forms,
+            extreme_date=G["extreme_date"],
+            btc_ext=btc_ext,
+            btc_curr=btc_curr,
+            top_n=1000,
+        )
 
         if df_ranked.empty:
             st.warning("Рейтинг пуст: RANK отсутствует в данных CMC.")
@@ -697,6 +737,26 @@ with tab_rating:
                 with f_col9:
                     st.caption("Дата добавления монеты в базу CMC (dateAdded).")
 
+            # ---------- СОРТИРОВКА КНОПКАМИ ----------
+            if "rating_sort" not in st.session_state:
+                st.session_state["rating_sort"] = "Баллы ↓"
+
+            st.markdown("#### Сортировка")
+            sort_options = ["Баллы ↓", "Баллы ↑", "Тикер", "Сила актива ↓", "Объём 24ч ↓", "Капитализация ↓"]
+            sort_cols = st.columns(len(sort_options))
+            for col, opt in zip(sort_cols, sort_options):
+                with col:
+                    if st.button(
+                        opt,
+                        key=f"sort_btn_{opt}",
+                        use_container_width=True,
+                        type="primary" if st.session_state["rating_sort"] == opt else "secondary",
+                    ):
+                        st.session_state["rating_sort"] = opt
+                        st.rerun()
+
+            sort_by = st.session_state["rating_sort"]
+
             # ---------- ПРИМЕНЕНИЕ ФИЛЬТРОВ ----------
             df_f = df_ranked.copy()
 
@@ -732,12 +792,19 @@ with tab_rating:
             if date_to is not None:
                 df_f = df_f[df_f["_date_added_dt"] <= pd.Timestamp(date_to).normalize()]
 
-            sort_cols = ["total_score"]
-            sort_asc = [False]
-            if "_rank_num" in df_f.columns:
-                sort_cols.append("_rank_num")
-                sort_asc.append(True)
-            df_f = df_f.sort_values(by=sort_cols, ascending=sort_asc).reset_index(drop=True)
+            # ---------- ПРИМЕНЕНИЕ СОРТИРОВКИ ----------
+            if sort_by == "Сила актива ↓":
+                df_f = _sort_by_strength(df_f)
+            elif sort_by == "Баллы ↓":
+                df_f = df_f.sort_values("total_score", ascending=False, na_position="last").reset_index(drop=True)
+            elif sort_by == "Баллы ↑":
+                df_f = df_f.sort_values("total_score", ascending=True, na_position="last").reset_index(drop=True)
+            elif sort_by == "Тикер":
+                df_f = df_f.sort_values("SECID", ascending=True, na_position="last").reset_index(drop=True)
+            elif sort_by == "Объём 24ч ↓":
+                df_f = df_f.sort_values("VALTODAY", ascending=False, na_position="last").reset_index(drop=True)
+            elif sort_by == "Капитализация ↓":
+                df_f = df_f.sort_values("MCAP", ascending=False, na_position="last").reset_index(drop=True)
 
             st.caption(f"Показано: **{len(df_f)}** из **{len(df_ranked)}** монет")
 
@@ -774,7 +841,8 @@ with tab_rating:
                 st.caption(
                     "Баллы: Ранг (rank 1 = 100, rank 2 = 99, …) + "
                     "W (вверх=100, рейндж=50, вниз=0, нет данных=0) + "
-                    "Сила (>0 = 100, <0 = 0, нет данных=0). Максимум 300."
+                    "Сила vs BTC (>0 = 100, -5..0 = 50, <-5 = 0, нет данных=0). Максимум 300. "
+                    "BTC всегда = 0% (якорь)."
                 )
 
 
