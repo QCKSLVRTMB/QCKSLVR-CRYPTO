@@ -1,17 +1,20 @@
-# core/ranking.py
 """
-Рейтинг: 3 критерия — ранг CMC + W-формация + сила актива.
+Рейтинг: 3 критерия — ранг CMC + W-формация + сила актива ОТНОСИТЕЛЬНО BTC.
 Максимум 300 баллов.
   rank:      1 → 100, 2 → 99, … 100 → 1, 101+ → 0
   W:         вверх=100, рейндж=50, вниз=0, нет данных=0
-  strength:  >0 → 100, иначе 0 (в т.ч. если нет EXT_PRICE → 0)
+  strength:  rel = рост_монеты − рост_BTC;
+             >0 → 100, −5..0 → 50, <−5 → 0, нет данных → 0
+             (BTC: rel ≡ 0 → 50, нейтральный бенчмарк)
 """
 
 from __future__ import annotations
 
+import numpy as np
 import pandas as pd
 
 _W_MAP = {"вверх": 100, "рейндж": 50, "вниз": 0}
+_STRENGTH_NEUTRAL_BAND = -5.0  # %: монеты, отстающие от BTC не сильнее чем на 5%, получают 50
 
 
 def _rank_score(rank) -> int:
@@ -24,16 +27,14 @@ def _rank_score(rank) -> int:
     return max(0, 101 - r)
 
 
-def _strength(price, ext_price) -> float:
-    """(PRICE / EXT_PRICE − 1) × 100. Нет данных → 0.0."""
-    try:
-        p = float(price or 0)
-        e = float(ext_price or 0)
-    except (TypeError, ValueError):
-        return 0.0
-    if e <= 0 or p <= 0:
-        return 0.0
-    return (p / e - 1.0) * 100.0
+def _strength_score(rel: float, has_ext: bool) -> int:
+    if not has_ext:
+        return 0
+    if rel > 0:
+        return 100
+    if rel >= _STRENGTH_NEUTRAL_BAND:
+        return 50
+    return 0
 
 
 def calc_ranking(
@@ -46,13 +47,13 @@ def calc_ranking(
 ) -> pd.DataFrame:
     """
     Добавляет колонки:
-      strength        — % изменение от экстремума (0.0 если данных нет)
+      strength        — % относительно BTC (BTC = 0.0; нет данных → 0.0)
       has_ext_data    — True, если есть цена на экстремуме (EXT_PRICE > 0)
       score_rank      — 0..100
-      score_w         — 0 / 50 / 100 (0 если нет W-данных)
-      score_strength  — 0 / 100
+      score_w         — 0 / 50 / 100
+      score_strength  — 0 / 50 / 100
       total_score     — 0..300
-      w_form_raw      — 'вверх' / 'рейндж' / 'вниз' / '' (нет данных)
+      w_form_raw      — 'вверх' / 'рейндж' / 'вниз' / ''
     Оставляет только RANK в [1, top_n].
     """
     if df is None or df.empty:
@@ -61,15 +62,21 @@ def calc_ranking(
     w_forms = w_forms or {}
     out = df.copy()
 
-    # 1) Сила актива
-    out["strength"] = out.apply(
-        lambda r: _strength(r.get("PRICE"), r.get("EXT_PRICE")), axis=1
-    )
-    if "EXT_PRICE" in out.columns:
-        _ext = pd.to_numeric(out["EXT_PRICE"], errors="coerce").fillna(0.0)
-    else:
-        _ext = pd.Series(0.0, index=out.index)
-    out["has_ext_data"] = _ext > 0
+    # 0) Якорь BTC: рост индекса от экстремума
+    try:
+        btc_chg = (float(btc_curr) / float(btc_ext) - 1.0) * 100.0
+    except (TypeError, ValueError, ZeroDivisionError):
+        btc_chg = 0.0
+
+    # 1) Сила относительно BTC (векторизованно)
+    price = pd.to_numeric(out.get("PRICE"), errors="coerce").fillna(0.0)
+    ext = pd.to_numeric(out.get("EXT_PRICE"), errors="coerce").fillna(0.0)
+    ok = (price > 0) & (ext > 0)
+    out["has_ext_data"] = ok
+    out["strength"] = np.where(ok, (price / ext - 1.0) * 100.0 - btc_chg, 0.0)
+    # BTC — сам бенчмарк: гарантированно 0 (страховка от float-дрейфа
+    # и от несовпадения btc_ext/btc_curr с колонками строки)
+    out.loc[out["SECID"].astype(str).str.upper() == "BTC", "strength"] = 0.0
 
     # 2) Ранг
     rank_col = next(
@@ -99,8 +106,11 @@ def calc_ranking(
     out["score_w"] = _w_res.map(lambda x: x[0])
     out["w_form_raw"] = _w_res.map(lambda x: x[1])
 
-    # 4) Сила > 0 → 100, иначе 0 (в т.ч. если нет данных о цене на экстремуме)
-    out["score_strength"] = (out["strength"] > 0).astype(int) * 100
+    # 4) Сила относительно BTC
+    out["score_strength"] = [
+        _strength_score(s, h)
+        for s, h in zip(out["strength"], out["has_ext_data"])
+    ]
 
     # 5) Итого
     out["total_score"] = out["score_rank"] + out["score_w"] + out["score_strength"]
