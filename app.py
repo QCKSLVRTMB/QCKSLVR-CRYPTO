@@ -802,9 +802,17 @@ with tab_rating:
             elif sort_by == "Тикер":
                 df_f = df_f.sort_values("SECID", ascending=True, na_position="last").reset_index(drop=True)
             elif sort_by == "Объём 24ч ↓":
-                df_f = df_f.sort_values("VALTODAY", ascending=False, na_position="last").reset_index(drop=True)
+                if "VALTODAY" in df_f.columns:
+                    df_f = df_f.sort_values("VALTODAY", ascending=False, na_position="last").reset_index(drop=True)
+                else:
+                    df_f = df_f.sort_values("total_score", ascending=False, na_position="last").reset_index(drop=True)
             elif sort_by == "Капитализация ↓":
-                df_f = df_f.sort_values("MCAP", ascending=False, na_position="last").reset_index(drop=True)
+                if "MCAP" in df_f.columns:
+                    df_f = df_f.sort_values("MCAP", ascending=False, na_position="last").reset_index(drop=True)
+                elif "MARKET_CAP" in df_f.columns:
+                    df_f = df_f.sort_values("MARKET_CAP", ascending=False, na_position="last").reset_index(drop=True)
+                else:
+                    df_f = df_f.sort_values("total_score", ascending=False, na_position="last").reset_index(drop=True)
 
             st.caption(f"Показано: **{len(df_f)}** из **{len(df_ranked)}** монет")
 
